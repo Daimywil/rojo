@@ -470,17 +470,17 @@ enum Field<'a> {
     Ref(Option<usize>),
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     data: &'a [u8],
     at: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(super) fn new(data: &'a [u8]) -> Self {
         Self { data, at: 0 }
     }
 
-    fn bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
+    pub(super) fn bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
         let end = self
             .at
             .checked_add(len)
@@ -491,22 +491,22 @@ impl<'a> Reader<'a> {
         Ok(bytes)
     }
 
-    fn u8(&mut self) -> Result<u8, String> {
+    pub(super) fn u8(&mut self) -> Result<u8, String> {
         Ok(self.bytes(1)?[0])
     }
 
-    fn u32(&mut self) -> Result<u32, String> {
+    pub(super) fn u32(&mut self) -> Result<u32, String> {
         Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
     }
 
     /// A string or a buffer, stored as its length followed by its bytes.
-    fn string(&mut self) -> Result<&'a [u8], String> {
+    pub(super) fn string(&mut self) -> Result<&'a [u8], String> {
         let len = self.u32()? as usize;
         self.bytes(len)
     }
 
     /// The bytes of `count` values of `width` bytes each.
-    fn array(&mut self, count: usize, width: usize) -> Result<&'a [u8], String> {
+    pub(super) fn array(&mut self, count: usize, width: usize) -> Result<&'a [u8], String> {
         self.bytes(count.checked_mul(width).ok_or("is truncated")?)
     }
 
@@ -549,7 +549,7 @@ fn le_f32(bytes: &[u8], at: usize) -> f32 {
 
 /// Reads an array of referents, which are stored interleaved, with their sign
 /// moved to the lowest bit, as the difference from the previous one.
-fn referents(array: &[u8], count: usize) -> Vec<i32> {
+pub(super) fn referents(array: &[u8], count: usize) -> Vec<i32> {
     let mut last = 0i32;
     (0..count)
         .map(|index| {

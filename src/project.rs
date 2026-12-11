@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ffi::OsStr,
     fs, io,
     net::IpAddr,
@@ -135,6 +135,19 @@ pub struct Project {
     /// Globs are relative to the folder the project file is in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sync_rules: Vec<SyncRule>,
+
+    /// Groups of place IDs under names of the project's choosing, for what
+    /// differs between the places the project is served into. A node's
+    /// `$assets` can give each group its own directory.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, BTreeSet<u64>>,
+
+    /// If specified, TypeScript declarations for the assets in the project's
+    /// `$assets` directories are written to this file, relative to the folder
+    /// the project file is in. `rojo serve` keeps the file up to date while
+    /// it runs, and `rojo asset-types` writes it once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_types: Option<PathBuf>,
 
     /// The path to the file that this project came from. Relative paths in the
     /// project should be considered relative to the parent of this field, also
@@ -435,13 +448,48 @@ pub struct ProjectNode {
     /// changes to the directory are applied in Studio.
     ///
     /// Children that are also described by this project are left alone.
-    #[serde(
-        rename = "$assets",
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "crate::path_serializer::serialize_option_absolute",
-        default
-    )]
-    pub assets: Option<PathBuf>,
+    ///
+    /// This can also be a directory for each group of the project's
+    /// `places`, by name. The instance's children are then only synced in
+    /// the places of those groups, each with the directory of its group.
+    #[serde(rename = "$assets", skip_serializing_if = "Option::is_none", default)]
+    pub assets: Option<AssetDirs>,
+}
+
+/// The value of `$assets`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum AssetDirs {
+    /// One directory that every place syncs with.
+    Shared(PathBuf),
+
+    /// A directory per group of places, by the group's name in the project's
+    /// `places`.
+    PerPlace(BTreeMap<String, PathBuf>),
+}
+
+impl AssetDirs {
+    pub fn paths(&self) -> Box<dyn Iterator<Item = &Path> + '_> {
+        match self {
+            AssetDirs::Shared(path) => Box::new(std::iter::once(path.as_path())),
+            AssetDirs::PerPlace(paths) => Box::new(paths.values().map(PathBuf::as_path)),
+        }
+    }
+}
+
+impl Serialize for AssetDirs {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use crate::path_serializer::display_absolute;
+
+        match self {
+            AssetDirs::Shared(path) => serializer.serialize_str(&display_absolute(path)),
+            AssetDirs::PerPlace(paths) => serializer.collect_map(
+                paths
+                    .iter()
+                    .map(|(place, path)| (place, display_absolute(path))),
+            ),
+        }
+    }
 }
 
 impl ProjectNode {
@@ -633,6 +681,70 @@ mod test {
         .expect("Failed to parse project with serveAllowedHosts");
 
         assert_eq!(project.serve_allowed_hosts, vec!["mypc.lan", "192.168.1.5"]);
+    }
+
+    #[test]
+    fn assets_are_one_directory_or_one_per_group_of_places() {
+        let project_json = r#"{
+            "name": "TestProject",
+            "places": {
+                "lobby": [122782083499089, 104868198575814],
+                "afkWorld": [75216152088287]
+            },
+            "tree": {
+                "$className": "DataModel",
+                "ReplicatedStorage": {
+                    "$assets": "assets/ReplicatedStorage"
+                },
+                "Workspace": {
+                    "$assets": {
+                        "lobby": "assets/Lobby",
+                        "afkWorld": "assets/AFKWorld"
+                    }
+                }
+            }
+        }"#;
+
+        let project = Project::load_from_slice(
+            project_json.as_bytes(),
+            PathBuf::from("/test/default.project.json"),
+            None,
+        )
+        .expect("Failed to parse project with places");
+
+        assert_eq!(
+            project.places["lobby"],
+            BTreeSet::from([122782083499089, 104868198575814])
+        );
+        assert_eq!(project.places["afkWorld"], BTreeSet::from([75216152088287]));
+
+        let shared = project.tree.children["ReplicatedStorage"]
+            .assets
+            .clone()
+            .unwrap();
+        assert_eq!(
+            shared,
+            AssetDirs::Shared(PathBuf::from("assets/ReplicatedStorage"))
+        );
+
+        let per_place = project.tree.children["Workspace"].assets.clone().unwrap();
+        assert_eq!(
+            per_place,
+            AssetDirs::PerPlace(BTreeMap::from([
+                ("lobby".to_owned(), PathBuf::from("assets/Lobby")),
+                ("afkWorld".to_owned(), PathBuf::from("assets/AFKWorld")),
+            ]))
+        );
+
+        // Paths are written with forward slashes on every platform.
+        assert_eq!(
+            serde_json::to_string(&AssetDirs::Shared(PathBuf::from(r"assets\Shared"))).unwrap(),
+            r#""assets/Shared""#
+        );
+        assert_eq!(
+            serde_json::to_string(&per_place).unwrap(),
+            r#"{"afkWorld":"assets/AFKWorld","lobby":"assets/Lobby"}"#
+        );
     }
 
     #[test]

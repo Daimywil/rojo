@@ -1,5 +1,6 @@
 //! Defines Rojo's CLI through clap types.
 
+mod asset_types;
 mod build;
 mod doc;
 mod fmt_project;
@@ -16,6 +17,7 @@ use anyhow::Context;
 use clap::Parser;
 use thiserror::Error;
 
+pub use self::asset_types::AssetTypesCommand;
 pub use self::build::BuildCommand;
 pub use self::doc::DocCommand;
 pub use self::fmt_project::FmtProjectCommand;
@@ -50,6 +52,7 @@ impl Options {
             Subcommand::Doc(subcommand) => subcommand.run(),
             Subcommand::Plugin(subcommand) => subcommand.run(),
             Subcommand::Syncback(subcommand) => subcommand.run(self.global),
+            Subcommand::AssetTypes(subcommand) => subcommand.run(),
         }
     }
 }
@@ -124,6 +127,7 @@ pub enum Subcommand {
     Doc(DocCommand),
     Plugin(PluginCommand),
     Syncback(SyncbackCommand),
+    AssetTypes(AssetTypesCommand),
 }
 
 pub(super) fn resolve_path(path: &Path) -> anyhow::Result<Cow<'_, Path>> {

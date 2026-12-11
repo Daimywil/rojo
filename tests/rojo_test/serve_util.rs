@@ -416,6 +416,21 @@ impl TestServeSession {
         Ok(deserialize_msgpack(&body).expect("Server returned malformed response"))
     }
 
+    /// Lists the asset directories the way a plugin with the given place
+    /// open does.
+    pub fn get_api_assets_for_place(
+        &self,
+        place_id: u64,
+    ) -> Result<AssetsResponse, reqwest::Error> {
+        let url = format!(
+            "http://localhost:{}/api/assets?placeId={place_id}",
+            self.port
+        );
+        let body = reqwest::blocking::get(url)?.bytes()?;
+
+        Ok(deserialize_msgpack(&body).expect("Server returned malformed response"))
+    }
+
     /// Sends a request to one of the `/api/assets/*` endpoints and decodes the
     /// response, panicking if the server returned an error.
     pub fn post_api_assets<Req: Serialize, Res: DeserializeOwned>(

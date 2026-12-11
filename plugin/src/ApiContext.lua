@@ -352,10 +352,13 @@ function ApiContext:__assetsRequest(endpoint: string, body)
 end
 
 --[[
-	Lists the asset directories synced into instances.
+	Lists the asset directories synced into instances of this place. Places
+	can have directories of their own, so the server is told which one this
+	is. Servers from before that have the same directories for every place
+	and ignore it.
 ]]
 function ApiContext:assets()
-	local url = ("%s/api/assets"):format(self.__baseUrl)
+	local url = ("%s/api/assets?placeId=%d"):format(self.__baseUrl, game.PlaceId)
 
 	return Http.get(url)
 		:andThen(rejectFailedRequests)

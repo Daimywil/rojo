@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -71,14 +72,36 @@ pub struct InstanceMetadata {
     /// all non-JSON middleware.
     pub schema: Option<String>,
 
-    /// The directory this instance's children are synced with as assets, if
-    /// it was declared with `$assets` in a project file.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "path_serializer::serialize_option_absolute"
-    )]
-    pub asset_dir: Option<PathBuf>,
+    /// The directories this instance's children are synced with as assets, if
+    /// it was declared with `$assets` in a project file. There is more than
+    /// one if the places the project is served into each have their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asset_dirs: Vec<AssetDir>,
+}
+
+/// A directory that the children of an instance are synced with as assets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetDir {
+    #[serde(serialize_with = "path_serializer::serialize_absolute")]
+    pub path: PathBuf,
+
+    /// The places the directory is for, or `None` if it's for every place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<AssetPlace>,
+}
+
+impl AssetDir {
+    /// A directory that every place syncs with.
+    pub fn shared(path: PathBuf) -> Self {
+        Self { path, place: None }
+    }
+}
+
+/// A group of places from the `places` of a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetPlace {
+    pub name: String,
+    pub ids: BTreeSet<u64>,
 }
 
 impl InstanceMetadata {
@@ -91,7 +114,7 @@ impl InstanceMetadata {
             specified_id: None,
             middleware: None,
             schema: None,
-            asset_dir: None,
+            asset_dirs: Vec::new(),
         }
     }
 
@@ -141,8 +164,14 @@ impl InstanceMetadata {
         Self { schema, ..self }
     }
 
+    /// Sets the one directory that every place syncs the instance's children
+    /// with as assets.
     pub fn asset_dir(self, asset_dir: Option<PathBuf>) -> Self {
-        Self { asset_dir, ..self }
+        self.asset_dirs(asset_dir.into_iter().map(AssetDir::shared).collect())
+    }
+
+    pub fn asset_dirs(self, asset_dirs: Vec<AssetDir>) -> Self {
+        Self { asset_dirs, ..self }
     }
 }
 
@@ -159,6 +188,15 @@ pub struct InstanceContext {
     pub emit_legacy_scripts: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sync_rules: Vec<SyncRule>,
+
+    /// The `places` of the project the instance comes from, which the
+    /// `$assets` of its nodes name directories for.
+    #[serde(default, skip_serializing_if = "places_are_empty")]
+    pub places: Arc<BTreeMap<String, BTreeSet<u64>>>,
+}
+
+fn places_are_empty(places: &Arc<BTreeMap<String, BTreeSet<u64>>>) -> bool {
+    places.is_empty()
 }
 
 impl InstanceContext {
@@ -167,6 +205,7 @@ impl InstanceContext {
             path_ignore_rules: Arc::new(Vec::new()),
             emit_legacy_scripts: emit_legacy_scripts_default().unwrap(),
             sync_rules: Vec::new(),
+            places: Arc::default(),
         }
     }
 
@@ -208,6 +247,15 @@ impl InstanceContext {
     /// Clears all sync rules for this InstanceContext
     pub fn clear_sync_rules(&mut self) {
         self.sync_rules.clear();
+    }
+
+    /// Replaces the groups of places. They aren't added to the ones of the
+    /// project around a nested project, since the names in a project file
+    /// are the ones that same file gives.
+    pub fn set_places(&mut self, places: &BTreeMap<String, BTreeSet<u64>>) {
+        if *self.places != *places {
+            self.places = Arc::new(places.clone());
+        }
     }
 
     pub fn set_emit_legacy_scripts(&mut self, emit_legacy_scripts: bool) {

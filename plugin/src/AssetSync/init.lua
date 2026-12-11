@@ -290,7 +290,9 @@ function AssetSync:__start()
 	self.__placeSession = if typeof(storedSession) == "string" then storedSession else nil
 
 	for _, containerInfo in info.containers do
-		local instance = self.__instanceMap.fromIds[containerInfo.id]
+		-- Servers from before places could have directories of their own
+		-- name a directory by its instance.
+		local instance = self.__instanceMap.fromIds[containerInfo.instance or containerInfo.id]
 		if instance == nil then
 			error(
 				string.format(

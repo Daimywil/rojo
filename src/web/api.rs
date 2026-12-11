@@ -80,7 +80,7 @@ pub async fn call(
         }
         (&Method::POST, "/api/write") => service.handle_api_write(request).await,
 
-        (&Method::GET, "/api/assets") => service.handle_api_assets().await,
+        (&Method::GET, "/api/assets") => service.handle_api_assets(&request).await,
         (&Method::GET, path) if path.starts_with("/api/assets/socket/") => {
             if is_upgrade_request(&request) {
                 service.handle_api_assets_socket(&mut request).await
@@ -271,9 +271,11 @@ impl ApiService {
         response
     }
 
-    /// Lists the asset directories that are synced into instances.
-    async fn handle_api_assets(&self) -> Response<Body> {
+    /// Lists the asset directories that are synced into instances of the
+    /// place the client has open, which it names in the query.
+    async fn handle_api_assets(&self, request: &Request<Body>) -> Response<Body> {
         let asset_store = self.serve_session.asset_store();
+        let place_id = ClientDetails::from_query(request.uri().query()).place_id;
 
         // The cursor is read first so that no change made while the client
         // syncs can slip by unnoticed.
@@ -281,8 +283,10 @@ impl ApiService {
         let containers = asset_store
             .containers()
             .into_iter()
+            .filter(|container| container.is_for(place_id))
             .map(|container| AssetContainer {
                 id: container.id,
+                instance: container.instance,
                 path: container.key,
             })
             .collect();

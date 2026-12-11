@@ -1,0 +1,14 @@
+{
+  "name": "asset_types",
+  "assetTypes": "types/Assets.d.ts",
+  "tree": {
+    "$className": "DataModel",
+    "ServerStorage": {
+      "$className": "ServerStorage",
+      "Assets": {
+        "$className": "Folder",
+        "$assets": "assets"
+      }
+    }
+  }
+}

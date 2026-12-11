@@ -13,7 +13,10 @@ use memofs::Vfs;
 use rayon::prelude::*;
 use rbx_dom_weak::types::Ref;
 
-use crate::{message_queue::MessageQueue, snapshot::RojoTree};
+use crate::{
+    message_queue::MessageQueue,
+    snapshot::{AssetDir, AssetPlace, RojoTree},
+};
 
 use super::{
     cache::{self, FileEntry},
@@ -48,13 +51,56 @@ pub enum AssetMessage {
 /// Public description of an asset directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerInfo {
-    /// The instance the assets are synced into.
+    /// What clients name the asset directory by. It's the instance the assets
+    /// are synced into for a directory that every place syncs with, which is
+    /// what it was before places could have their own, and clients from then
+    /// look for the instance by it.
     pub id: Ref,
+
+    /// The instance the assets are synced into. Several directories have the
+    /// same one when places have their own.
+    pub instance: Ref,
 
     /// The asset directory, relative to the project folder.
     pub key: String,
 
     pub root: PathBuf,
+
+    /// The places the directory is for, or `None` if it's for every place.
+    pub place: Option<AssetPlace>,
+}
+
+impl ContainerInfo {
+    /// Whether the place with the given ID syncs with this directory. A
+    /// client that doesn't say which place it has open only gets the
+    /// directories that every place syncs with.
+    pub fn is_for(&self, place_id: Option<u64>) -> bool {
+        match (&self.place, place_id) {
+            (None, _) => true,
+            (Some(place), Some(id)) => place.ids.contains(&id),
+            (Some(_), None) => false,
+        }
+    }
+
+    /// Whether the directory is the one of the group of places with the given
+    /// name, or of a group that has the place with that ID.
+    pub fn is_for_named(&self, place: &str) -> bool {
+        self.place.as_ref().is_some_and(|group| {
+            group.name == place || place.parse().is_ok_and(|id: u64| group.ids.contains(&id))
+        })
+    }
+}
+
+/// An asset file that the index of its directory knows about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedFile {
+    /// The file's path relative to its asset directory.
+    pub path: String,
+
+    /// The hash of the file's contents when it was last read.
+    pub hash: Hash,
+
+    pub absolute: PathBuf,
 }
 
 #[derive(Debug)]
@@ -636,12 +682,16 @@ fn sync_index(
     changes
 }
 
-/// Finds every instance declared with `$assets` and the directory it uses.
-pub fn find_containers(tree: &RojoTree) -> Vec<(Ref, PathBuf)> {
+/// Finds every instance declared with `$assets` and the directories it uses.
+pub fn find_containers(tree: &RojoTree) -> Vec<(Ref, AssetDir)> {
     tree.descendants(tree.get_root_id())
-        .filter_map(|instance| {
-            let dir = instance.metadata().asset_dir.as_ref()?;
-            Some((instance.id(), dir.clone()))
+        .flat_map(|instance| {
+            let id = instance.id();
+            instance
+                .metadata()
+                .asset_dirs
+                .iter()
+                .map(move |dir| (id, dir.clone()))
         })
         .collect()
 }
@@ -787,7 +837,8 @@ impl AssetStore {
         let mut new_containers = Vec::with_capacity(found.len());
         let mut changed = found.len() != inner.containers.len();
 
-        for (id, root) in found {
+        for (instance, dir) in found {
+            let AssetDir { path: root, place } = dir;
             let key = container_key(&project_folder, &root);
 
             let existing = inner
@@ -798,16 +849,40 @@ impl AssetStore {
             match existing {
                 Some(index) => {
                     let mut container = inner.containers.swap_remove(index);
-                    if container.info.id != id {
+
+                    // A directory of some places keeps the ID it was given,
+                    // which is all that clients know it by.
+                    let id = match (&place, &container.info.place) {
+                        (None, _) => instance,
+                        (Some(_), Some(_)) => container.info.id,
+                        (Some(_), None) => Ref::new(),
+                    };
+
+                    if container.info.id != id
+                        || container.info.instance != instance
+                        || container.info.place != place
+                    {
                         container.info.id = id;
+                        container.info.instance = instance;
+                        container.info.place = place;
                         changed = true;
                     }
                     new_containers.push(container);
                 }
                 None => {
                     changed = true;
+                    let id = match place {
+                        None => instance,
+                        Some(_) => Ref::new(),
+                    };
                     new_containers.push(Container {
-                        info: ContainerInfo { id, key, root },
+                        info: ContainerInfo {
+                            id,
+                            instance,
+                            key,
+                            root,
+                            place,
+                        },
                         canonical_root: None,
                         files: None,
                     });
@@ -822,7 +897,7 @@ impl AssetStore {
             let unique = seen.insert(container.info.root.clone());
             if !unique {
                 log::error!(
-                    "The asset directory {} is used by more than one instance. Only the first one will be synced.",
+                    "The asset directory {} is used more than once. Only the first use will be synced.",
                     container.info.key
                 );
             }
@@ -1768,6 +1843,28 @@ impl AssetStore {
                 Ok((path, contents))
             })
             .collect()
+    }
+
+    /// Returns where every indexed asset file of a container is, and the hash
+    /// of its contents, for reading what the assets are without reading
+    /// files that didn't change again.
+    pub fn indexed_files(&self, container: Ref) -> anyhow::Result<Vec<IndexedFile>> {
+        let mut inner = self.lock();
+        let index = inner.scanned(container)?;
+        let container = &inner.containers[index];
+        let root = container.canonical_root.as_ref().unwrap();
+
+        Ok(container
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(path, entry)| IndexedFile {
+                absolute: absolute_path(root, path),
+                path: path.clone(),
+                hash: entry.hash,
+            })
+            .collect())
     }
 
     /// Returns the hash of every indexed asset file in a container.
@@ -4417,5 +4514,161 @@ mod test {
         let loaded = fixture.store.load_all(fixture.container).unwrap();
         let paths: Vec<&str> = loaded.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(paths, ["B.rbxm", "Dir/A.rbxm"]);
+    }
+
+    /// A place whose Workspace has a directory for each of two groups of
+    /// places, next to the directory that every place syncs with.
+    fn per_place_fixture() -> (Fixture, Ref) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dunce::canonicalize(dir.path()).unwrap();
+        let assets = project.join("assets");
+
+        let place = |name: &str, ids: &[u64]| {
+            Some(AssetPlace {
+                name: name.to_owned(),
+                ids: ids.iter().copied().collect(),
+            })
+        };
+
+        let mut tree = RojoTree::new(InstanceSnapshot::new().class_name("DataModel"));
+        let container = tree.insert_instance(
+            tree.get_root_id(),
+            InstanceSnapshot::new()
+                .class_name("Folder")
+                .name("Assets")
+                .metadata(InstanceMetadata::new().asset_dir(Some(assets.clone()))),
+        );
+        let workspace = tree.insert_instance(
+            tree.get_root_id(),
+            InstanceSnapshot::new()
+                .class_name("Workspace")
+                .name("Workspace")
+                .metadata(InstanceMetadata::new().asset_dirs(vec![
+                    AssetDir {
+                        path: project.join("places").join("lobby"),
+                        place: place("lobby", &[1, 2]),
+                    },
+                    AssetDir {
+                        path: project.join("places").join("afk"),
+                        place: place("afkWorld", &[3]),
+                    },
+                ])),
+        );
+
+        let store = AssetStore::new(&project, None);
+        assert!(store.refresh_containers(&tree));
+        store.scan_all().unwrap();
+
+        let fixture = Fixture {
+            _dir: dir,
+            project,
+            assets,
+            tree,
+            store,
+            container,
+        };
+        (fixture, workspace)
+    }
+
+    fn keys_for(store: &AssetStore, place_id: Option<u64>) -> Vec<String> {
+        store
+            .containers()
+            .into_iter()
+            .filter(|container| container.is_for(place_id))
+            .map(|container| container.key)
+            .collect()
+    }
+
+    #[test]
+    fn places_only_get_their_own_directories() {
+        let (fixture, _) = per_place_fixture();
+        let store = &fixture.store;
+
+        assert_eq!(keys_for(store, Some(1)), ["assets", "places/lobby"]);
+        assert_eq!(keys_for(store, Some(2)), ["assets", "places/lobby"]);
+        assert_eq!(keys_for(store, Some(3)), ["assets", "places/afk"]);
+        // A place that is in no group, and a client from before places could
+        // have their own directories, which doesn't say which place it has.
+        assert_eq!(keys_for(store, Some(4)), ["assets"]);
+        assert_eq!(keys_for(store, None), ["assets"]);
+    }
+
+    #[test]
+    fn directories_of_one_instance_are_told_apart() {
+        let (fixture, workspace) = per_place_fixture();
+        let containers = fixture.store.containers();
+
+        // Clients from before places could have their own directories find
+        // the instance of a directory by its ID.
+        assert_eq!(containers[0].id, fixture.container);
+        assert_eq!(containers[0].instance, fixture.container);
+
+        assert_eq!(containers[1].instance, workspace);
+        assert_eq!(containers[2].instance, workspace);
+        assert_ne!(containers[1].id, workspace);
+        assert_ne!(containers[2].id, workspace);
+        assert_ne!(containers[1].id, containers[2].id);
+
+        // Nothing changed, so clients keep the IDs they have.
+        assert!(!fixture.store.refresh_containers(&fixture.tree));
+        assert_eq!(fixture.store.containers(), containers);
+
+        let model = studio_model("Lobby", 0.0);
+        fixture
+            .store
+            .write(
+                "client",
+                "1",
+                containers[1].id,
+                vec![write_op("Lobby.rbxm", model)],
+            )
+            .unwrap();
+
+        let files = |container: &ContainerInfo| -> Vec<String> {
+            fixture
+                .store
+                .indexed_files(container.id)
+                .unwrap()
+                .into_iter()
+                .map(|file| file.path)
+                .collect()
+        };
+        assert_eq!(files(&containers[1]), ["Lobby.rbxm"]);
+        assert!(files(&containers[2]).is_empty());
+        assert!(fixture.project.join("places/lobby/Lobby.rbxm").is_file());
+        assert!(fs::read_dir(fixture.project.join("places/afk"))
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    #[test]
+    fn directories_that_stop_being_for_every_place_get_another_id() {
+        let mut fixture = fixture();
+        let before = fixture.store.containers();
+        assert_eq!(before[0].id, fixture.container);
+
+        let place = Some(AssetPlace {
+            name: "lobby".to_owned(),
+            ids: [1].into(),
+        });
+
+        // The instance is the same one, so its ID would name the directory
+        // for clients that should no longer get it.
+        let mut metadata = fixture
+            .tree
+            .get_instance(fixture.container)
+            .unwrap()
+            .metadata()
+            .clone();
+        metadata.asset_dirs[0].place = place.clone();
+        fixture.tree.update_metadata(fixture.container, metadata);
+
+        assert!(fixture.store.refresh_containers(&fixture.tree));
+        let after = fixture.store.containers();
+        assert_eq!(after[0].instance, fixture.container);
+        assert_ne!(after[0].id, fixture.container);
+        assert_eq!(after[0].place, place);
+        assert_eq!(keys_for(&fixture.store, None), Vec::<String>::new());
     }
 }

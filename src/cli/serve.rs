@@ -17,7 +17,7 @@ use crate::{
     web::{interface::PROTOCOL_VERSION, LiveServer},
 };
 
-use super::{resolve_path, GlobalOptions};
+use super::{asset_types, resolve_path, GlobalOptions};
 
 const DEFAULT_BIND_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
 const DEFAULT_PORT: u16 = 34872;
@@ -91,6 +91,8 @@ impl ServeCommand {
         // Index asset directories up front, so the first sync doesn't have to
         // wait for it, and so they're watched from the start.
         session.asset_store().scan_all()?;
+
+        asset_types::keep_updated(Arc::clone(&session));
 
         let ip = self
             .address

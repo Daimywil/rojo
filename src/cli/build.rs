@@ -43,6 +43,13 @@ pub struct BuildCommand {
     /// Whether to automatically rebuild when any input files change.
     #[clap(long)]
     pub watch: bool,
+
+    /// The place to build, for projects whose `$assets` have a directory per
+    /// group of `places`: the name of a group, or the ID of a place in one.
+    ///
+    /// Without it, only the assets that every place has are built.
+    #[clap(long)]
+    pub place: Option<String>,
 }
 
 impl BuildCommand {
@@ -91,7 +98,7 @@ impl BuildCommand {
             session.asset_store().scan_all()?;
         }
 
-        write_model(&session, &output_path, output_kind)?;
+        write_model(&session, &output_path, output_kind, self.place.as_deref())?;
 
         if self.watch {
             let rt = Runtime::new().context("Failed to start the async runtime for watch mode")?;
@@ -118,7 +125,7 @@ impl BuildCommand {
                     break;
                 }
 
-                write_model(&session, &output_path, output_kind)?;
+                write_model(&session, &output_path, output_kind, self.place.as_deref())?;
             }
         }
 
@@ -179,14 +186,33 @@ fn write_model(
     session: &ServeSession,
     output: &Path,
     output_kind: OutputKind,
+    place: Option<&str>,
 ) -> anyhow::Result<()> {
     println!("Building project '{}'", session.project_name());
+
+    if place.is_none() {
+        let mut groups: Vec<String> = session
+            .asset_store()
+            .containers()
+            .into_iter()
+            .filter_map(|container| Some(container.place?.name))
+            .collect();
+        groups.sort_unstable();
+        groups.dedup();
+
+        if !groups.is_empty() {
+            println!(
+                "Leaving out the assets that only some places have. Pass --place with one of: {}",
+                groups.join(", ")
+            );
+        }
+    }
 
     let tree = session.tree();
 
     // Assets aren't part of the tree, so projects with asset directories are
     // built from a copy of the tree that has them added.
-    let with_assets = dom_with_assets(&tree, session.asset_store())?;
+    let with_assets = dom_with_assets(&tree, session.asset_store(), place)?;
     let dom = with_assets.as_ref().unwrap_or_else(|| tree.inner());
     let root_id = dom.root_ref();
 

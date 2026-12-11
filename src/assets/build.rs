@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use rayon::prelude::*;
 use rbx_dom_weak::{types::Ref, InstanceBuilder, WeakDom};
 
@@ -40,8 +40,43 @@ fn follow_index_path(dom: &WeakDom, path: &[usize]) -> Ref {
 /// Builds a copy of the tree's DOM with the contents of every asset directory
 /// added to it. Returns `None` if the project has no asset directories, in
 /// which case the tree's DOM can be used as-is.
-pub fn dom_with_assets(tree: &RojoTree, store: &AssetStore) -> anyhow::Result<Option<WeakDom>> {
-    let containers = store.containers();
+///
+/// Directories that only some places sync with are added if they're the ones
+/// of `place`: the name of a group of the project's `places`, or the ID of a
+/// place in one.
+pub fn dom_with_assets(
+    tree: &RojoTree,
+    store: &AssetStore,
+    place: Option<&str>,
+) -> anyhow::Result<Option<WeakDom>> {
+    let mut containers = store.containers();
+
+    if let Some(place) = place {
+        if !containers
+            .iter()
+            .any(|container| container.is_for_named(place))
+        {
+            let mut groups: Vec<&str> = containers
+                .iter()
+                .filter_map(|container| Some(container.place.as_ref()?.name.as_str()))
+                .collect();
+            groups.sort_unstable();
+            groups.dedup();
+
+            bail!(
+                "No asset directory is for the place \"{place}\". The project has directories for: {}",
+                if groups.is_empty() {
+                    "no place in particular".to_owned()
+                } else {
+                    groups.join(", ")
+                }
+            );
+        }
+    }
+
+    containers.retain(|container| {
+        container.place.is_none() || place.is_some_and(|place| container.is_for_named(place))
+    });
     if containers.is_empty() {
         return Ok(None);
     }
@@ -62,7 +97,7 @@ pub fn dom_with_assets(tree: &RojoTree, store: &AssetStore) -> anyhow::Result<Op
     }
 
     for container in containers {
-        let target = follow_index_path(&dom, &index_path(source, container.id));
+        let target = follow_index_path(&dom, &index_path(source, container.instance));
 
         let files = store.load_all(container.id)?;
         let parsed: Vec<(String, WeakDom)> = files
@@ -113,7 +148,7 @@ mod test {
 
     use crate::{
         assets::rbxm,
-        snapshot::{InstanceMetadata, InstanceSnapshot},
+        snapshot::{AssetDir, AssetPlace, InstanceMetadata, InstanceSnapshot},
     };
 
     fn model_file(class: &str, name: &str) -> Vec<u8> {
@@ -157,7 +192,7 @@ mod test {
         let store = AssetStore::new(dir.path(), None);
         store.refresh_containers(&tree);
 
-        let dom = dom_with_assets(&tree, &store).unwrap().unwrap();
+        let dom = dom_with_assets(&tree, &store, None).unwrap().unwrap();
 
         let storage = dom.get_by_ref(dom.root().children()[0]).unwrap();
         assert_eq!(storage.name, "ServerStorage");
@@ -220,7 +255,7 @@ mod test {
 
         let store = AssetStore::new(dir.path(), None);
         store.refresh_containers(&tree);
-        let dom = dom_with_assets(&tree, &store).unwrap().unwrap();
+        let dom = dom_with_assets(&tree, &store, None).unwrap().unwrap();
 
         let container = dom.get_by_ref(dom.root().children()[0]).unwrap();
         let order: Vec<String> = container
@@ -240,6 +275,83 @@ mod test {
         let store = AssetStore::new(dir.path(), None);
         store.refresh_containers(&tree);
 
-        assert!(dom_with_assets(&tree, &store).unwrap().is_none());
+        assert!(dom_with_assets(&tree, &store, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn directories_of_some_places_are_only_built_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let lobby = dir.path().join("lobby");
+        let afk = dir.path().join("afk");
+        for (assets, name) in [(&shared, "Crate"), (&lobby, "Lobby"), (&afk, "Island")] {
+            fs::create_dir_all(assets).unwrap();
+            fs::write(
+                assets.join(format!("{name}.rbxm")),
+                model_file("Model", name),
+            )
+            .unwrap();
+        }
+
+        let place = |name: &str, id: u64| {
+            Some(AssetPlace {
+                name: name.to_owned(),
+                ids: [id].into(),
+            })
+        };
+
+        let mut tree = RojoTree::new(InstanceSnapshot::new().class_name("DataModel"));
+        let workspace = tree.insert_instance(
+            tree.get_root_id(),
+            InstanceSnapshot::new()
+                .class_name("Workspace")
+                .name("Workspace")
+                .metadata(InstanceMetadata::new().asset_dirs(vec![
+                    AssetDir {
+                        path: lobby,
+                        place: place("lobby", 1),
+                    },
+                    AssetDir {
+                        path: afk,
+                        place: place("afkWorld", 2),
+                    },
+                ])),
+        );
+        tree.insert_instance(
+            workspace,
+            InstanceSnapshot::new()
+                .class_name("Folder")
+                .name("Shared")
+                .metadata(InstanceMetadata::new().asset_dir(Some(shared))),
+        );
+
+        let store = AssetStore::new(dir.path(), None);
+        store.refresh_containers(&tree);
+
+        // The names of what's in Workspace, and of what's in its one folder.
+        let built = |place: Option<&str>| {
+            let dom = dom_with_assets(&tree, &store, place).unwrap().unwrap();
+            let workspace = dom.get_by_ref(dom.root().children()[0]).unwrap();
+
+            let mut names = Vec::new();
+            for child in workspace.children() {
+                let child = dom.get_by_ref(*child).unwrap();
+                names.push(child.name.clone());
+                for grandchild in child.children() {
+                    let grandchild = dom.get_by_ref(*grandchild).unwrap();
+                    if child.class == "Folder" {
+                        names.push(format!("{}/{}", child.name, grandchild.name));
+                    }
+                }
+            }
+            names
+        };
+
+        assert_eq!(built(None), ["Shared", "Shared/Crate"]);
+        assert_eq!(built(Some("lobby")), ["Shared", "Shared/Crate", "Lobby"]);
+        assert_eq!(built(Some("2")), ["Shared", "Shared/Crate", "Island"]);
+
+        let err = dom_with_assets(&tree, &store, Some("match")).unwrap_err();
+        assert!(err.to_string().contains("afkWorld, lobby"), "{err}");
     }
 }

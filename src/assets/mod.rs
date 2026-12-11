@@ -24,8 +24,10 @@ mod plan;
 mod rbxm;
 mod state;
 mod store;
+mod types;
 
 pub use build::dom_with_assets;
 pub use plan::{PlanAction, PlanReason};
 pub use state::{Group, Hash};
 pub use store::{AckEntry, AssetMessage, AssetStore, WriteOp};
+pub use types::{locate_containers, write_if_changed, AssetTypes, TypedContainer};

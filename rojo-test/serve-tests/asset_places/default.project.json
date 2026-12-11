@@ -1,0 +1,25 @@
+{
+  "name": "asset_places",
+  "assetTypes": "types/Assets.d.ts",
+  "places": {
+    "lobby": [1, 2],
+    "afkWorld": [3]
+  },
+  "tree": {
+    "$className": "DataModel",
+    "ServerStorage": {
+      "$className": "ServerStorage",
+      "Assets": {
+        "$className": "Folder",
+        "$assets": "assets"
+      }
+    },
+    "Workspace": {
+      "$className": "Workspace",
+      "$assets": {
+        "lobby": "places/lobby",
+        "afkWorld": "places/afk"
+      }
+    }
+  }
+}

@@ -14,11 +14,11 @@ use rbx_reflection::ClassTag;
 
 use crate::{
     glob::IgnorableGlob,
-    project::{PathNode, Project, ProjectNode},
+    project::{AssetDirs, PathNode, Project, ProjectNode},
     resolution::UnresolvedValue,
     snapshot::{
-        InstanceContext, InstanceMetadata, InstanceSnapshot, InstanceWithMeta, InstigatingSource,
-        PathIgnoreRule, SyncRule,
+        AssetDir, AssetPlace, InstanceContext, InstanceMetadata, InstanceSnapshot,
+        InstanceWithMeta, InstigatingSource, PathIgnoreRule, SyncRule,
     },
     snapshot_middleware::Middleware,
     syncback::{filter_properties, FsSnapshot, SyncbackReturn, SyncbackSnapshot},
@@ -57,6 +57,7 @@ pub fn snapshot_project(
     context.add_sync_rules(sync_rules);
     context.add_path_ignore_rules(rules);
     context.add_path_ignore_rules(asset_dir_ignore_rules(&project));
+    context.set_places(&project.places);
     context.set_emit_legacy_scripts(
         project
             .emit_legacy_scripts
@@ -115,7 +116,7 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 /// has to skip them if they're inside of a directory used with `$path`.
 fn asset_dir_ignore_rules(project: &Project) -> Vec<PathIgnoreRule> {
     fn collect(folder: &Path, node: &ProjectNode, rules: &mut Vec<PathIgnoreRule>) {
-        if let Some(assets) = &node.assets {
+        for assets in node.assets.iter().flat_map(|assets| assets.paths()) {
             let dir = normalize_path(&folder.join(assets));
             if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) {
                 let pattern = globset::escape(&name.to_string_lossy());
@@ -139,6 +140,55 @@ fn asset_dir_ignore_rules(project: &Project) -> Vec<PathIgnoreRule> {
     let mut rules = Vec::new();
     collect(project.folder_location(), &project.tree, &mut rules);
     rules
+}
+
+/// Works out which directory the places of a project sync the children of a
+/// node with, from its `$assets`.
+fn asset_dirs(
+    context: &InstanceContext,
+    assets: &AssetDirs,
+    project_folder: &Path,
+) -> anyhow::Result<Vec<AssetDir>> {
+    let per_place = match assets {
+        AssetDirs::Shared(path) => {
+            return Ok(vec![AssetDir::shared(normalize_path(
+                &project_folder.join(path),
+            ))])
+        }
+        AssetDirs::PerPlace(per_place) => per_place,
+    };
+
+    let mut dirs: Vec<AssetDir> = Vec::with_capacity(per_place.len());
+
+    for (name, path) in per_place {
+        let Some(ids) = context.places.get(name) else {
+            bail!(
+                "\"{name}\" is not one of the project's `places`. \
+                 Add it there with the IDs of its places."
+            );
+        };
+
+        // A place can only sync an instance's children with one directory.
+        for other in &dirs {
+            let other = other.place.as_ref().unwrap();
+            if let Some(id) = ids.intersection(&other.ids).next() {
+                bail!(
+                    "Place {id} is in both \"{}\" and \"{name}\", which each have their own directory.",
+                    other.name
+                );
+            }
+        }
+
+        dirs.push(AssetDir {
+            path: normalize_path(&project_folder.join(path)),
+            place: Some(AssetPlace {
+                name: name.clone(),
+                ids: ids.clone(),
+            }),
+        });
+    }
+
+    Ok(dirs)
 }
 
 pub fn snapshot_project_node(
@@ -355,7 +405,13 @@ pub fn snapshot_project_node(
             );
         }
         metadata.ignore_unknown_instances = true;
-        metadata.asset_dir = Some(normalize_path(&project_folder.join(assets)));
+        metadata.asset_dirs = asset_dirs(context, assets, project_folder).with_context(|| {
+            format!(
+                "The $assets of \"{}\" can't be used.\nProject path: {}",
+                instance_name,
+                project_path.display()
+            )
+        })?;
     }
 
     if let Some(id) = &node.id {
@@ -1211,5 +1267,126 @@ mod test {
         .expect("snapshot returned no instances");
 
         insta::assert_yaml_snapshot!(instance_snapshot);
+    }
+
+    fn snapshot_with_assets(places: &str, assets: &str) -> anyhow::Result<InstanceSnapshot> {
+        let mut imfs = InMemoryFs::new();
+        imfs.load_snapshot(
+            "/foo",
+            VfsSnapshot::dir([(
+                "default.project.json",
+                VfsSnapshot::file(format!(
+                    r#"
+                    {{
+                        "name": "per-place-assets",
+                        "places": {places},
+                        "tree": {{
+                            "$className": "DataModel",
+                            "Workspace": {{
+                                "$className": "Workspace",
+                                "$assets": {assets}
+                            }}
+                        }}
+                    }}
+                "#
+                )),
+            )]),
+        )
+        .unwrap();
+
+        let vfs = Vfs::new(imfs);
+
+        snapshot_project(
+            &InstanceContext::default(),
+            &vfs,
+            Path::new("/foo/default.project.json"),
+            "NOT_IN_SNAPSHOT",
+        )
+        .map(|snapshot| snapshot.expect("snapshot returned no instances"))
+    }
+
+    #[test]
+    fn assets_can_have_a_directory_per_group_of_places() {
+        let _ = env_logger::try_init();
+
+        let snapshot = snapshot_with_assets(
+            r#"{ "lobby": [1, 2], "afkWorld": [3], "match": [4] }"#,
+            r#"{ "lobby": "places/lobby", "afkWorld": "./places/afk" }"#,
+        )
+        .unwrap();
+
+        let workspace = &snapshot.children[0];
+        assert!(workspace.metadata.ignore_unknown_instances);
+
+        let dirs: Vec<(PathBuf, &str, Vec<u64>)> = workspace
+            .metadata
+            .asset_dirs
+            .iter()
+            .map(|dir| {
+                let place = dir.place.as_ref().unwrap();
+                (
+                    dir.path.clone(),
+                    place.name.as_str(),
+                    place.ids.iter().copied().collect(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            dirs,
+            [
+                (
+                    normalize_path(Path::new("/foo/places/afk")),
+                    "afkWorld",
+                    vec![3]
+                ),
+                (
+                    normalize_path(Path::new("/foo/places/lobby")),
+                    "lobby",
+                    vec![1, 2]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn assets_can_have_one_directory_for_every_place() {
+        let _ = env_logger::try_init();
+
+        let snapshot = snapshot_with_assets(r#"{ "lobby": [1] }"#, r#""assets""#).unwrap();
+
+        assert_eq!(
+            snapshot.children[0].metadata.asset_dirs,
+            [AssetDir::shared(normalize_path(Path::new("/foo/assets")))]
+        );
+    }
+
+    #[test]
+    fn assets_of_places_the_project_does_not_name_are_refused() {
+        let _ = env_logger::try_init();
+
+        let err = snapshot_with_assets(r#"{ "lobby": [1] }"#, r#"{ "loby": "places/lobby" }"#)
+            .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(r#"The $assets of "Workspace""#),
+            "{message}"
+        );
+        assert!(message.contains(r#""loby" is not one of"#), "{message}");
+    }
+
+    #[test]
+    fn assets_of_groups_that_share_a_place_are_refused() {
+        let _ = env_logger::try_init();
+
+        let err = snapshot_with_assets(
+            r#"{ "lobby": [1, 2], "testing": [2, 3] }"#,
+            r#"{ "lobby": "places/lobby", "testing": "places/testing" }"#,
+        )
+        .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(message.contains("Place 2 is in both"), "{message}");
     }
 }

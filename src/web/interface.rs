@@ -321,8 +321,11 @@ pub struct RefPatchResponse<'a> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetContainer {
-    /// The instance that the assets are children of.
+    /// What requests name the asset directory by.
     pub id: Ref,
+
+    /// The instance that the assets are children of.
+    pub instance: Ref,
 
     /// The asset directory, relative to the project.
     pub path: String,

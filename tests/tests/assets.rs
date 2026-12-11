@@ -1,6 +1,12 @@
 //! End-to-end tests for syncing assets declared with `$assets`.
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
 
 use rbx_dom_weak::{types::Ref, InstanceBuilder, WeakDom};
 use tempfile::tempdir;
@@ -166,6 +172,20 @@ fn with_assets(callback: impl FnOnce(&TestServeSession, Assets)) {
         };
         callback(&session, assets);
     });
+}
+
+/// Waits for a file to hold what a test expects, since it's written some time
+/// after what the test did. Returns what it held when time ran out otherwise.
+fn wait_for_file(path: &Path, expected: impl Fn(&str) -> bool) -> String {
+    let started = Instant::now();
+
+    loop {
+        let contents = fs::read_to_string(path).unwrap_or_default();
+        if expected(&contents) || started.elapsed() > Duration::from_secs(20) {
+            return contents;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
@@ -696,4 +716,370 @@ fn build_includes_assets() {
     // The asset directory isn't touched by building.
     assert!(!project.join(".rojo").exists());
     assert!(Path::new(&assets).join("Tree.rbxm").exists());
+}
+
+#[test]
+fn asset_types_are_generated() {
+    let _ = env_logger::try_init();
+
+    let dir = tempdir().unwrap();
+    let project = dir.path().join("project");
+    let assets = project.join("assets");
+    fs::create_dir_all(assets.join("Maps - Bounty")).unwrap();
+
+    fs::write(
+        project.join("default.project.json"),
+        r#"{
+            "name": "assets",
+            "assetTypes": "src/Assets.d.ts",
+            "tree": {
+                "$className": "DataModel",
+                "ReplicatedStorage": {
+                    "Assets": {
+                        "$className": "Folder",
+                        "$assets": "assets"
+                    }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        assets.join("Maps - Bounty").join("Rock.rbxm"),
+        stored_model("Rock", 0.5),
+    )
+    .unwrap();
+    fs::write(assets.join("Tree.rbxm"), studio_model("Tree", 0.0)).unwrap();
+
+    let run = |extra_args: &[&str]| {
+        let output = Command::new(ROJO_PATH)
+            .args(["asset-types", project.to_str().unwrap()])
+            .args(extra_args)
+            .env("RUST_LOG", "error")
+            .current_dir(get_working_dir_path())
+            .output()
+            .expect("Couldn't start Rojo");
+
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "Rojo did not exit successfully");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    // The project says where its asset types go.
+    let types_path = project.join("src").join("Assets.d.ts");
+    assert!(run(&[]).starts_with("Wrote asset types to "));
+
+    let types = fs::read_to_string(&types_path).unwrap();
+    let declarations = "
+\tinterface ReplicatedStorage {
+\t\treadonly Assets: WithChildren<Folder, {
+\t\t\t\"Maps - Bounty\": WithChildren<Folder, {
+\t\t\t\tRock: Part;
+\t\t\t}>;
+\t\t\tTree: Part;
+\t\t}>;
+\t}
+}
+";
+    assert!(types.ends_with(declarations), "{types}");
+    assert!(types.contains("type WithChildren<"), "{types}");
+
+    // Generating them again leaves the file alone.
+    let modified = fs::metadata(&types_path).unwrap().modified().unwrap();
+    assert!(run(&[]).contains("are up to date"));
+    assert_eq!(
+        fs::metadata(&types_path).unwrap().modified().unwrap(),
+        modified
+    );
+
+    // They can be written somewhere else too.
+    let other_path = dir.path().join("other.d.ts");
+    run(&["--output", other_path.to_str().unwrap()]);
+    assert_eq!(fs::read_to_string(other_path).unwrap(), types);
+}
+
+#[test]
+fn asset_types_need_somewhere_to_go() {
+    let _ = env_logger::try_init();
+
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("default.project.json"),
+        r#"{
+            "name": "assets",
+            "tree": {
+                "$className": "DataModel",
+                "ServerStorage": {
+                    "$className": "ServerStorage",
+                    "$assets": "assets"
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let output = Command::new(ROJO_PATH)
+        .args(["asset-types", dir.path().to_str().unwrap()])
+        .env("RUST_LOG", "error")
+        .current_dir(get_working_dir_path())
+        .output()
+        .expect("Couldn't start Rojo");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("assetTypes"), "{stderr}");
+}
+
+#[test]
+fn serving_keeps_asset_types_up_to_date() {
+    run_serve_test("asset_types", |session, _redactions| {
+        let info = session.get_api_rojo().unwrap();
+        let containers = session.get_api_assets().unwrap().containers;
+        assert_eq!(containers.len(), 1);
+
+        let assets = Assets {
+            session: &session,
+            session_id: info.session_id,
+            container: containers[0].id,
+        };
+
+        // The types are there from the start, before there are any assets.
+        let types_path = session.path().join("types").join("Assets.d.ts");
+        let types = wait_for_file(&types_path, |types| {
+            types.contains("readonly Assets: Folder;")
+        });
+        assert!(types.contains("readonly Assets: Folder;"), "{types}");
+
+        // An edit made in Studio.
+        let response = assets.write(vec![write_op("Maps/Rock.rbxm", studio_model("Rock", 0.5))]);
+        assert!(response.failures.is_empty());
+
+        let types = wait_for_file(&types_path, |types| types.contains("Rock: Part;"));
+        assert!(
+            types.contains("\t\t\tMaps: WithChildren<Folder, {\n\t\t\t\tRock: Part;\n\t\t\t}>;\n"),
+            "{types}"
+        );
+
+        // A change to the files, like `git checkout` makes.
+        let file = session.path().join("assets").join("Maps").join("Rock.rbxm");
+        fs::write(&file, stored_model("Pebble", 1.0)).unwrap();
+
+        let types = wait_for_file(&types_path, |types| types.contains("Pebble: Part;"));
+        assert!(types.contains("Pebble: Part;"), "{types}");
+        assert!(!types.contains("Rock: Part;"), "{types}");
+
+        fs::remove_file(&file).unwrap();
+
+        let types = wait_for_file(&types_path, |types| !types.contains("Pebble"));
+        assert!(types.contains("readonly Assets: Folder;"), "{types}");
+    });
+}
+
+#[test]
+fn places_sync_their_own_directories() {
+    run_serve_test("asset_places", |session, _redactions| {
+        let info = session.get_api_rojo().unwrap();
+
+        let read = session.get_api_read(info.root_instance_id).unwrap();
+        let workspace = read
+            .instances
+            .values()
+            .find(|instance| instance.name == "Workspace")
+            .unwrap()
+            .id;
+
+        let paths = |place_id: Option<u64>| -> Vec<String> {
+            let assets = match place_id {
+                Some(place_id) => session.get_api_assets_for_place(place_id),
+                None => session.get_api_assets(),
+            };
+            let mut paths: Vec<String> = assets
+                .unwrap()
+                .containers
+                .into_iter()
+                .map(|container| container.path)
+                .collect();
+            paths.sort();
+            paths
+        };
+
+        let container = |place_id: Option<u64>, path: &str| {
+            let assets = match place_id {
+                Some(place_id) => session.get_api_assets_for_place(place_id),
+                None => session.get_api_assets(),
+            };
+            assets
+                .unwrap()
+                .containers
+                .into_iter()
+                .find(|container| container.path == path)
+                .unwrap()
+        };
+
+        assert_eq!(paths(Some(1)), ["assets", "places/lobby"]);
+        assert_eq!(paths(Some(2)), ["assets", "places/lobby"]);
+        assert_eq!(paths(Some(3)), ["assets", "places/afk"]);
+        // A place in no group, an unpublished place, and a plugin from before
+        // places could have their own directories, which doesn't say which
+        // place it has open.
+        assert_eq!(paths(Some(4)), ["assets"]);
+        assert_eq!(paths(Some(0)), ["assets"]);
+        assert_eq!(paths(None), ["assets"]);
+
+        // Both directories are synced into Workspace, so they're named by
+        // something else.
+        let lobby = container(Some(1), "places/lobby");
+        let afk = container(Some(3), "places/afk");
+        assert_eq!(lobby.instance, workspace);
+        assert_eq!(afk.instance, workspace);
+        assert_ne!(lobby.id, afk.id);
+        assert_ne!(lobby.id, workspace);
+
+        // The directory every place syncs with is still named by its
+        // instance, which is where older plugins look for it.
+        let shared = container(None, "assets");
+        assert_eq!(shared.id, shared.instance);
+
+        let lobby_assets = Assets {
+            session: &session,
+            session_id: info.session_id,
+            container: lobby.id,
+        };
+        let afk_assets = Assets {
+            session: &session,
+            session_id: info.session_id,
+            container: afk.id,
+        };
+
+        // An edit made in Studio in the lobby only reaches the lobby's files.
+        let response = lobby_assets.write(vec![write_op("Lobby.rbxm", studio_model("Lobby", 0.5))]);
+        assert!(response.failures.is_empty());
+
+        assert!(session.path().join("places/lobby/Lobby.rbxm").is_file());
+        assert!(!session.path().join("places/afk/Lobby.rbxm").exists());
+        assert!(!session.path().join("assets/Lobby.rbxm").exists());
+
+        // The other place has nothing to sync: neither it nor its directory
+        // has any assets.
+        let plan = afk_assets.plan("3", Vec::new());
+        assert!(plan.need_upload.is_empty());
+        assert!(plan.actions.is_empty());
+
+        // The types say which places have the asset, and it isn't a member
+        // of Workspace, which the other places would throw for.
+        let types_path = session.path().join("types").join("Assets.d.ts");
+        let types = wait_for_file(&types_path, |types| types.contains("Lobby: Part;"));
+        assert!(
+            types.contains(
+                "\tinterface Places {\n\
+                 \t\tafkWorld: {\n\
+                 \t\t\tWorkspace: Workspace;\n\
+                 \t\t};\n\
+                 \t\tlobby: {\n\
+                 \t\t\tWorkspace: WithChildren<Workspace, {\n\
+                 \t\t\t\tLobby: Part;\n\
+                 \t\t\t}>;\n\
+                 \t\t};\n\
+                 \t}\n"
+            ),
+            "{types}"
+        );
+        assert!(!types.contains("interface Workspace"), "{types}");
+    });
+}
+
+#[test]
+fn build_includes_the_assets_of_one_place() {
+    let _ = env_logger::try_init();
+
+    let dir = tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir_all(project.join("places/lobby")).unwrap();
+    fs::create_dir_all(project.join("places/afk")).unwrap();
+    fs::create_dir_all(project.join("assets")).unwrap();
+
+    fs::write(
+        project.join("default.project.json"),
+        r#"{
+            "name": "asset_places",
+            "places": { "lobby": [1, 2], "afkWorld": [3] },
+            "tree": {
+                "$className": "DataModel",
+                "ServerStorage": {
+                    "$className": "ServerStorage",
+                    "$assets": "assets"
+                },
+                "Workspace": {
+                    "$className": "Workspace",
+                    "$assets": { "lobby": "places/lobby", "afkWorld": "places/afk" }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        project.join("assets/Crate.rbxm"),
+        stored_model("Crate", 0.0),
+    )
+    .unwrap();
+    fs::write(
+        project.join("places/lobby/Lobby.rbxm"),
+        stored_model("Lobby", 0.0),
+    )
+    .unwrap();
+    fs::write(
+        project.join("places/afk/Island.rbxm"),
+        stored_model("Island", 0.0),
+    )
+    .unwrap();
+
+    // The names of what a build has in Workspace and ServerStorage.
+    let build = |place: Option<&str>| -> Result<Vec<String>, String> {
+        let output_path = dir.path().join("place.rbxl");
+        let mut command = Command::new(ROJO_PATH);
+        command.args([
+            "build",
+            project.to_str().unwrap(),
+            "-o",
+            output_path.to_str().unwrap(),
+        ]);
+        if let Some(place) = place {
+            command.args(["--place", place]);
+        }
+
+        let output = command
+            .env("RUST_LOG", "error")
+            .current_dir(get_working_dir_path())
+            .output()
+            .expect("Couldn't start Rojo");
+
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+
+        let place = rbx_binary::from_reader(fs::read(output_path).unwrap().as_slice()).unwrap();
+        let mut names = Vec::new();
+        for service in place.root().children() {
+            let service = place.get_by_ref(*service).unwrap();
+            for child in service.children() {
+                let child = place.get_by_ref(*child).unwrap();
+                names.push(format!("{}.{}", service.name, child.name));
+            }
+        }
+        names.sort();
+        Ok(names)
+    };
+
+    assert_eq!(build(None).unwrap(), ["ServerStorage.Crate"]);
+    assert_eq!(
+        build(Some("lobby")).unwrap(),
+        ["ServerStorage.Crate", "Workspace.Lobby"]
+    );
+    assert_eq!(
+        build(Some("3")).unwrap(),
+        ["ServerStorage.Crate", "Workspace.Island"]
+    );
+
+    let err = build(Some("match")).unwrap_err();
+    assert!(err.contains("afkWorld, lobby"), "{err}");
 }
