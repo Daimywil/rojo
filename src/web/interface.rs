@@ -412,10 +412,12 @@ pub struct AssetsPlanResponse {
     /// previous sync to compare against, both sides are simply merged, which
     /// clients may want to confirm first.
     pub first_sync: bool,
-    /// Assets Studio has that are the same asset as a file, though the place
-    /// never synced either and the client gave them another path. If there
+    /// Assets Studio has that are the same asset as a file, though the client
+    /// gave them another path: same-named siblings that were given each
+    /// other's files, or assets and files the place never synced. If there
     /// are any, the client should give those assets the paths of their files
-    /// and plan again, or both sides end up with two of each.
+    /// and plan again. Otherwise siblings are written over each other's
+    /// files, or both sides end up with two of an asset.
     #[serde(default)]
     pub matches: Vec<AssetMatch>,
 }

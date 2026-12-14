@@ -162,22 +162,34 @@ pub struct PlanResult {
     /// nothing is known about which side changed what.
     pub first_sync: bool,
 
-    /// Assets Studio has that turned out to be files the place never synced,
-    /// though Studio gave them other paths. See [`AssetMatch`].
+    /// Assets Studio has that turned out to be what a file at another path
+    /// holds. See [`AssetMatch`].
     pub matches: Vec<AssetMatch>,
 }
 
-/// An asset in Studio and a file that are the same asset, though the place
-/// never synced either and they have different paths.
+/// An asset in Studio and a file that are the same asset, though the plugin
+/// gave Studio's asset another path.
 ///
-/// An asset can get into Studio without being synced: through Team Create,
-/// or because the place was published from another one. A place that then
-/// gets the asset's file as well has both, with no telling from their names
-/// that they belong together, so the plugin gives Studio's asset a path that
-/// doesn't take the file's. Going by paths alone, both are new, and each
-/// would be copied to the other side, leaving two of the asset on both.
-/// Clients are told about these instead, to give Studio's asset the path of
-/// its file and plan again.
+/// Siblings that share a name are only told apart by the suffixes of their
+/// files, and nothing in Studio says which of them has which suffix. The
+/// plugin goes by what each was last synced as, which doesn't always tell:
+///
+/// - Studio doesn't serialize an asset to the same bytes every time a place
+///   is opened. It hands out the children of an instance in another order,
+///   for one. An asset that serializes to something new can only be given a
+///   suffix by the order its siblings are in, which changes just as easily.
+///   Each sibling then looks like an edit of whichever file it was given,
+///   and gets written over that file, or replaced by it.
+/// - An asset can get into Studio without being synced: through Team Create,
+///   or because the place was published from another one. A place that then
+///   gets the asset's file as well has both, with no telling from their
+///   names that they belong together, so the plugin gives Studio's asset a
+///   path that doesn't take the file's. Going by paths alone, both are new,
+///   and each would be copied to the other side, leaving two of the asset on
+///   both.
+///
+/// Their contents do tell, so clients are told about these instead, to give
+/// Studio's asset the path of its file and plan again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetMatch {
     /// The path Studio gave its asset.
@@ -1352,22 +1364,16 @@ impl AssetStore {
         };
         let mut agreed = Vec::new();
 
-        // Assets and files that are new to the place, and that only one side
-        // has at their path.
-        let mut studio_only = Vec::new();
-        let mut file_only = Vec::new();
+        // Assets of Studio's that aren't what the file at their path holds,
+        // and files that no asset of Studio's is known to belong to. An
+        // asset and a file among these can still be the same asset under
+        // another path (see `AssetMatch`).
+        let mut misplaced = Vec::new();
+        let mut unclaimed = Vec::new();
 
         for path in paths {
             if skipped.contains(path) {
                 continue;
-            }
-
-            if !bases.contains_key(path) {
-                match (studio_map.contains_key(path), files.contains_key(path)) {
-                    (true, false) if uploaded(path).is_some() => studio_only.push(path),
-                    (false, true) => file_only.push(path),
-                    _ => {}
-                }
             }
 
             let sides = AssetSides {
@@ -1384,6 +1390,23 @@ impl AssetStore {
                 base: bases.get(path),
                 place_saved,
             };
+
+            // Whether Studio's asset is what the file holds, or still what
+            // it last synced with a file that didn't change since. Only
+            // known of assets that were uploaded, so an asset that wasn't is
+            // taken to be where it belongs.
+            let belongs_here = uploaded(path).is_none()
+                || sides.studio_matches_file == Some(true)
+                || (sides.studio_matches_base
+                    && sides.base.map(|base| base.fs) == sides.fs
+                    && sides.fs.is_some());
+
+            if !belongs_here {
+                misplaced.push(path);
+            }
+            if sides.fs.is_some() && (sides.studio.is_none() || !belongs_here) {
+                unclaimed.push(path);
+            }
 
             match decide(sides) {
                 Decision::NeedsUpload => result.need_upload.push(path.to_owned()),
@@ -1417,27 +1440,35 @@ impl AssetStore {
             }
         }
 
-        // An asset only Studio has and a file only the filesystem has can
-        // still be the same asset, if their paths only differ by the suffixes
-        // that tell same-named siblings apart (see `AssetMatch`). Whether they
-        // are shows in their contents.
-        let mut unsynced_files: HashMap<Vec<Vec<u8>>, Vec<&str>> = HashMap::new();
-        for &path in &file_only {
-            unsynced_files
+        // An asset of Studio's that isn't what the file at its path holds
+        // can still be what another file holds, if their paths only differ
+        // by the suffixes that tell same-named siblings apart (see
+        // `AssetMatch`). Whether it is shows in their contents. Only files
+        // that no other asset of Studio's belongs to are looked at, so that
+        // a copy of an asset doesn't take the file of the one it was copied
+        // from.
+        let mut unclaimed_files: HashMap<Vec<Vec<u8>>, Vec<&str>> = HashMap::new();
+        for &path in &unclaimed {
+            unclaimed_files
                 .entry(names::family_key(path))
                 .or_default()
                 .push(path);
         }
 
-        let same_assets: Vec<(&str, Vec<&str>)> = studio_only
+        let same_assets: Vec<(&str, Vec<&str>)> = misplaced
             .into_par_iter()
             .filter_map(|path| {
                 let staged = uploaded(path)?;
-                let same: Vec<&str> = unsynced_files
+                let same: Vec<&str> = unclaimed_files
                     .get(&names::family_key(path))?
                     .iter()
                     .copied()
                     .filter(|&file| {
+                        // Its own file was compared with it already.
+                        if file == path {
+                            return false;
+                        }
+
                         let entry = &files[file];
                         entry.hash == staged.canonical_hash
                             || root.as_deref().is_some_and(|root| {
@@ -3221,6 +3252,284 @@ mod test {
         assert_eq!(plan.matches, vec![asset_match("Wave~2.rbxm", "Wave.rbxm")]);
     }
 
+    /// One of several waterfalls that share a name. They're told apart by how
+    /// see-through they are, and `beams` is the order Studio has the
+    /// waterfall's children in, which changes what it serializes to.
+    fn waterfall(transparency: f32, beams: &[&str]) -> Vec<u8> {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let part = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("Part")
+                .with_name("Waterfall")
+                .with_property("Transparency", transparency),
+        );
+        for name in beams {
+            dom.insert(part, InstanceBuilder::new("Beam").with_name(*name));
+        }
+
+        let mut output = Vec::new();
+        rbx_binary::to_writer(&mut output, &dom, &[part]).unwrap();
+        output
+    }
+
+    /// Syncs waterfalls that share a name into files of their own, in the
+    /// order given, and returns what the files hold.
+    fn write_waterfalls(fixture: &Fixture, waterfalls: &[&[u8]]) -> Vec<Vec<u8>> {
+        let paths = ["Waterfall.rbxm", "Waterfall~2.rbxm", "Waterfall~3.rbxm"];
+        let ops = waterfalls
+            .iter()
+            .zip(paths)
+            .map(|(model, path)| write_op(path, model.to_vec()))
+            .collect();
+        let failures = fixture
+            .store
+            .write("client", "1", fixture.container, ops)
+            .unwrap();
+        assert_eq!(failures, Vec::new());
+
+        paths[..waterfalls.len()]
+            .iter()
+            .map(|path| fs::read(fixture.assets.join(path)).unwrap())
+            .collect()
+    }
+
+    fn read_waterfalls(fixture: &Fixture, count: usize) -> Vec<Vec<u8>> {
+        ["Waterfall.rbxm", "Waterfall~2.rbxm", "Waterfall~3.rbxm"][..count]
+            .iter()
+            .map(|path| fs::read(fixture.assets.join(path)).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn same_named_siblings_keep_their_files_when_studio_serializes_them_differently() {
+        let fixture = fixture();
+        let near = waterfall(0.1, &["Mist", "Foam"]);
+        let far = waterfall(0.2, &["Mist", "Foam"]);
+        let before = write_waterfalls(&fixture, &[&near, &far]);
+
+        // The place was opened again, and Studio has the beams of both in
+        // another order, so neither serializes to what it was synced as.
+        // Nothing tells the plugin which waterfall had which file then, and
+        // it gave them each other's.
+        let near = waterfall(0.1, &["Foam", "Mist"]);
+        let far = waterfall(0.2, &["Foam", "Mist"]);
+        let plan = plan_all_with_upload(
+            &fixture,
+            "1",
+            &[("Waterfall.rbxm", &far), ("Waterfall~2.rbxm", &near)],
+        );
+        assert_eq!(
+            plan.matches,
+            vec![
+                asset_match("Waterfall.rbxm", "Waterfall~2.rbxm"),
+                asset_match("Waterfall~2.rbxm", "Waterfall.rbxm"),
+            ]
+        );
+
+        // Once the plugin gave them the paths of their files, nothing is
+        // written and nothing in Studio is replaced.
+        let plan = plan_all_with_upload(
+            &fixture,
+            "1",
+            &[("Waterfall.rbxm", &near), ("Waterfall~2.rbxm", &far)],
+        );
+        assert_in_sync(&plan);
+        assert_eq!(plan.matches, Vec::new());
+        assert_eq!(read_waterfalls(&fixture, 2), before);
+    }
+
+    #[test]
+    fn same_named_siblings_are_not_replaced_by_each_others_files() {
+        let fixture = fixture();
+        let near = waterfall(0.1, &["Mist", "Foam"]);
+        let far = waterfall(0.2, &["Mist", "Foam"]);
+        write_waterfalls(&fixture, &[&near, &far]);
+
+        // The two were written to each other's files at some point, so each
+        // file remembers that it once held the other waterfall.
+        let before = write_waterfalls(&fixture, &[&far, &near]);
+
+        // Studio serializes one of them the way it did back then. That makes
+        // it look like an outdated version of the file that held it at the
+        // time, which now holds the other waterfall. Replacing it with that
+        // file would leave Studio with two of one and none of the other.
+        let far_again = waterfall(0.2, &["Foam", "Mist"]);
+        let studio = [
+            ("Waterfall.rbxm".to_owned(), hash_bytes(&near)),
+            ("Waterfall~2.rbxm".to_owned(), hash_bytes(&far_again)),
+        ];
+        let plan = fixture
+            .store
+            .plan("client", "1", None, fixture.container, &studio, &[])
+            .unwrap();
+        assert_eq!(plan.actions, Vec::new());
+        assert_eq!(
+            plan.need_upload,
+            vec!["Waterfall.rbxm".to_owned(), "Waterfall~2.rbxm".to_owned()]
+        );
+
+        let plan = plan_all_with_upload(
+            &fixture,
+            "1",
+            &[("Waterfall.rbxm", &near), ("Waterfall~2.rbxm", &far_again)],
+        );
+        assert_eq!(
+            plan.matches,
+            vec![
+                asset_match("Waterfall.rbxm", "Waterfall~2.rbxm"),
+                asset_match("Waterfall~2.rbxm", "Waterfall.rbxm"),
+            ]
+        );
+
+        let plan = plan_all_with_upload(
+            &fixture,
+            "1",
+            &[("Waterfall.rbxm", &far_again), ("Waterfall~2.rbxm", &near)],
+        );
+        assert_in_sync(&plan);
+        assert_eq!(read_waterfalls(&fixture, 2), before);
+    }
+
+    #[test]
+    fn deleting_a_same_named_sibling_leaves_the_others_their_files() {
+        let fixture = fixture();
+        let first = waterfall(0.1, &["Mist", "Foam"]);
+        let second = waterfall(0.2, &["Mist", "Foam"]);
+        let third = waterfall(0.3, &["Mist", "Foam"]);
+        let before = write_waterfalls(&fixture, &[&first, &second, &third]);
+
+        // The first one was deleted while the place wasn't syncing, and the
+        // others serialize differently now. Named in the order they're in,
+        // each has the file of the one before it.
+        let second = waterfall(0.2, &["Foam", "Mist"]);
+        let third = waterfall(0.3, &["Foam", "Mist"]);
+        let plan = plan_all_with_upload(
+            &fixture,
+            "1",
+            &[("Waterfall.rbxm", &second), ("Waterfall~2.rbxm", &third)],
+        );
+        assert_eq!(
+            plan.matches,
+            vec![
+                asset_match("Waterfall.rbxm", "Waterfall~2.rbxm"),
+                asset_match("Waterfall~2.rbxm", "Waterfall~3.rbxm"),
+            ]
+        );
+
+        // With their own files, the only thing left to settle is the one
+        // that's gone, which is the user's call.
+        let plan = plan_all_with_upload(
+            &fixture,
+            "1",
+            &[("Waterfall~2.rbxm", &second), ("Waterfall~3.rbxm", &third)],
+        );
+        assert_eq!(plan.matches, Vec::new());
+        assert_eq!(
+            plan.actions,
+            vec![PlanEntry {
+                path: "Waterfall.rbxm".to_owned(),
+                action: PlanAction::Conflict,
+                reason: Some(PlanReason::MissingInStudio),
+            }]
+        );
+        assert_eq!(read_waterfalls(&fixture, 3), before);
+    }
+
+    #[test]
+    fn edits_to_same_named_siblings_go_to_their_own_files() {
+        let fixture = fixture();
+        let near = waterfall(0.1, &["Mist", "Foam"]);
+        let far = waterfall(0.2, &["Mist", "Foam"]);
+        write_waterfalls(&fixture, &[&near, &far]);
+
+        // One of them was edited while the place wasn't syncing, and the
+        // plugin gave them each other's files. The one that wasn't edited is
+        // still what its file holds, which tells whose file is whose.
+        let edited = waterfall(0.5, &["Foam", "Mist"]);
+        let far = waterfall(0.2, &["Foam", "Mist"]);
+        let plan = plan_all_with_upload(
+            &fixture,
+            "1",
+            &[("Waterfall.rbxm", &far), ("Waterfall~2.rbxm", &edited)],
+        );
+        assert_eq!(
+            plan.matches,
+            vec![asset_match("Waterfall.rbxm", "Waterfall~2.rbxm")]
+        );
+
+        let plan = plan_all_with_upload(
+            &fixture,
+            "1",
+            &[("Waterfall.rbxm", &edited), ("Waterfall~2.rbxm", &far)],
+        );
+        assert_eq!(plan.matches, Vec::new());
+        assert_eq!(
+            plan.actions,
+            vec![PlanEntry {
+                path: "Waterfall.rbxm".to_owned(),
+                action: PlanAction::ToFs,
+                reason: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn siblings_that_are_what_their_files_hold_are_left_where_they_are() {
+        let fixture = fixture();
+        let near = waterfall(0.1, &["Mist", "Foam"]);
+        let far = waterfall(0.2, &["Mist", "Foam"]);
+        write_waterfalls(&fixture, &[&near, &far]);
+
+        // A copy of one of them was added in Studio. The file of the one it
+        // was copied from is taken, so the copy is a new asset.
+        let copy = waterfall(0.1, &["Foam", "Mist"]);
+        let plan = plan_all_with_upload(
+            &fixture,
+            "1",
+            &[
+                ("Waterfall.rbxm", &near),
+                ("Waterfall~2.rbxm", &far),
+                ("Waterfall~3.rbxm", &copy),
+            ],
+        );
+        assert_eq!(plan.matches, Vec::new());
+        assert_eq!(
+            plan.actions,
+            vec![PlanEntry {
+                path: "Waterfall~3.rbxm".to_owned(),
+                action: PlanAction::ToFs,
+                reason: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn assets_that_studio_serializes_like_it_did_before_are_not_replaced() {
+        let fixture = fixture();
+        let original = tree_model(&["Trunk", "Branch", "Leaf"]);
+        let reordered = tree_model(&["Leaf", "Trunk", "Branch"]);
+
+        for model in [&original, &reordered] {
+            fixture
+                .store
+                .write(
+                    "client",
+                    "1",
+                    fixture.container,
+                    vec![write_op("Tree.rbxm", model.clone())],
+                )
+                .unwrap();
+        }
+        let before = fs::read(fixture.assets.join("Tree.rbxm")).unwrap();
+
+        // Studio has the parts in the order it first had them in again, so
+        // the tree serializes to what it was synced as before the last time.
+        // That isn't an older version of it: nothing about it changed.
+        let plan = plan_with_upload(&fixture, "1", None, "Tree.rbxm", &original);
+        assert_in_sync(&plan);
+        assert_eq!(fs::read(fixture.assets.join("Tree.rbxm")).unwrap(), before);
+    }
+
     #[test]
     fn places_that_synced_before_are_looked_at_once() {
         let fixture = fixture();
@@ -4414,17 +4723,7 @@ mod test {
         // Studio has the first version again, for example because the place
         // was saved before the second one was synced. The file has the newer
         // one, which must not be overwritten.
-        let plan = fixture
-            .store
-            .plan(
-                "client",
-                "1",
-                None,
-                fixture.container,
-                &[("Rock.rbxm".to_owned(), hash_bytes(&first))],
-                &[],
-            )
-            .unwrap();
+        let plan = plan_with_upload(&fixture, "1", None, "Rock.rbxm", &first);
         assert_eq!(
             plan.actions,
             vec![PlanEntry {

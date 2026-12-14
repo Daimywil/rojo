@@ -429,6 +429,44 @@ return function()
 			container:Destroy()
 		end)
 
+		it("should give same-named siblings the files they turn out to be", function()
+			local container = make("Folder", "Assets")
+			local near = make("Part", "Waterfall", container)
+			local far = make("Part", "Waterfall", container)
+			local middle = make("Part", "Waterfall", container)
+			local hashes = { [near] = hash("n"), [far] = hash("f"), [middle] = hash("m") }
+
+			-- Studio has the children of every waterfall in another order than
+			-- when they were synced, so none of them serializes to what its
+			-- file was last synced as. The far one serializes to what it did
+			-- back when it was written to the first file by mistake.
+			local synced = {
+				{ path = "Waterfall.rbxm", hashes = { short("x"), short("f") } },
+				{ path = "Waterfall~2.rbxm", hashes = { short("y") } },
+				{ path = "Waterfall~3.rbxm", hashes = { short("z") } },
+			}
+			local files = { "Waterfall.rbxm", "Waterfall~2.rbxm", "Waterfall~3.rbxm" }
+
+			-- All there is to go by is that, and the order they're in.
+			local layout = Layout.compute(container, emptyInstanceMap(), nil, nil, Layout.hints(synced, files, hashes))
+			expect(layout.units["Waterfall.rbxm"]).to.equal(far)
+			expect(layout.units["Waterfall~2.rbxm"]).to.equal(near)
+			expect(layout.units["Waterfall~3.rbxm"]).to.equal(middle)
+
+			-- The server compared them with the files, and found the middle
+			-- one in the first file and the far one in the third. That counts
+			-- for more than what the files held before.
+			table.insert(synced, { path = "Waterfall.rbxm", hashes = { short("m") } })
+			table.insert(synced, { path = "Waterfall~3.rbxm", hashes = { short("f") } })
+
+			layout = Layout.compute(container, emptyInstanceMap(), nil, nil, Layout.hints(synced, files, hashes))
+			expect(layout.units["Waterfall.rbxm"]).to.equal(middle)
+			expect(layout.units["Waterfall~2.rbxm"]).to.equal(near)
+			expect(layout.units["Waterfall~3.rbxm"]).to.equal(far)
+
+			container:Destroy()
+		end)
+
 		it("should only give one of two identical assets the file they both match", function()
 			local container = make("Folder", "Assets")
 			local first = make("Animation", "Wave", container)

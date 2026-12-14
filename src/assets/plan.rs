@@ -102,7 +102,9 @@ pub enum Decision {
 /// is the state both sides last agreed on:
 ///
 /// - If only the file changed, or Studio went back to an older version, the
-///   file wins.
+///   file wins. Serializing an asset to what it did at an earlier time
+///   doesn't make Studio's version an older one: its contents also have to
+///   differ from the file and from what Studio last synced.
 /// - If only Studio changed, Studio wins, unless the place wasn't saved after
 ///   the last sync. Studio's version might be older than the file then.
 /// - If both sides changed, their contents are compared. Identical contents
@@ -176,12 +178,27 @@ fn decide_contents(sides: AssetSides) -> Decision {
             let fs_changed = fs != base.fs;
 
             if studio_changed && base.is_older_studio_version(&studio) {
-                // Studio's contents can still match the file, for example if
-                // the asset was changed and then changed back.
-                return match sides.studio_matches_file {
-                    Some(true) => Action(InSync, None),
-                    _ => Action(ToStudio, Some(OutdatedInStudio)),
-                };
+                // Serializing to what it did before doesn't make this an
+                // older version of the asset. Studio hands out an asset's
+                // children in another order from one time a place is opened
+                // to the next, and in an order it had them in before sooner
+                // or later, with nothing about the asset changed. So Studio's
+                // contents are looked at first: replacing it with its file
+                // unseen replaces assets nobody touched every time a place is
+                // opened, and replaces it with another asset altogether if
+                // the file isn't its own (see `AssetMatch`).
+                match sides.studio_matches_file {
+                    None => return NeedsUpload,
+                    // Studio's contents can also match the file because the
+                    // asset was changed and then changed back.
+                    Some(true) => return Action(InSync, None),
+                    Some(false) if !sides.studio_matches_base => {
+                        return Action(ToStudio, Some(OutdatedInStudio));
+                    }
+                    // Studio still has what it last synced, so it's handled
+                    // like any asset that only serializes differently.
+                    Some(false) => {}
+                }
             }
 
             match (studio_changed, fs_changed) {
@@ -546,19 +563,23 @@ mod test {
         base.older.push(short_hash(&A));
 
         // Studio went back to A, for example because the place wasn't saved
-        // after D was synced.
+        // after D was synced. Whether it did only shows in its contents.
         assert_eq!(
             decide(sides(Some(A), None, Some(B), Some(&base))),
+            Decision::NeedsUpload
+        );
+        assert_eq!(
+            decide(sides(Some(A), Some(A), Some(B), Some(&base))),
             because(PlanAction::ToStudio, PlanReason::OutdatedInStudio)
         );
         assert_eq!(
-            decide(unsaved(sides(Some(A), None, Some(B), Some(&base)))),
+            decide(unsaved(sides(Some(A), Some(A), Some(B), Some(&base)))),
             because(PlanAction::ToStudio, PlanReason::OutdatedInStudio)
         );
 
         // The file changed too, which is newer than an older version either way.
         assert_eq!(
-            decide(sides(Some(A), None, Some(C), Some(&base))),
+            decide(sides(Some(A), Some(A), Some(C), Some(&base))),
             because(PlanAction::ToStudio, PlanReason::OutdatedInStudio)
         );
 
@@ -566,6 +587,41 @@ mod test {
         assert_eq!(
             decide(sides(Some(A), None, None, Some(&base))),
             action(PlanAction::DeleteStudio)
+        );
+    }
+
+    #[test]
+    fn serializing_like_before_does_not_make_an_asset_outdated() {
+        // Studio synced A, then D. The file has D's contents (B).
+        let mut base = base(B, D);
+        base.older.push(short_hash(&A));
+
+        // Studio serializes the asset to A again, but it still has what it
+        // last synced: Studio only has the asset's children in the order it
+        // had them in at the time. Neither side changed.
+        assert_eq!(
+            decide(kept_base(sides(Some(A), None, Some(B), Some(&base)))),
+            Decision::NeedsUpload
+        );
+        assert_eq!(
+            decide(kept_base(sides(Some(A), Some(A), Some(B), Some(&base)))),
+            action(PlanAction::InSync)
+        );
+        assert_eq!(
+            decide(unsaved(kept_base(sides(
+                Some(A),
+                Some(A),
+                Some(B),
+                Some(&base)
+            )))),
+            action(PlanAction::InSync)
+        );
+
+        // A file that changed since wins, like for any asset Studio didn't
+        // change. That isn't Studio being outdated.
+        assert_eq!(
+            decide(kept_base(sides(Some(A), Some(A), Some(C), Some(&base)))),
+            action(PlanAction::ToStudio)
         );
     }
 

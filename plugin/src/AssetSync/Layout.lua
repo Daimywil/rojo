@@ -266,8 +266,14 @@ end
 	   never synced before, those are the names the files on disk have.
 
 	Siblings with the same name are otherwise told apart by the order they're
-	in, which changes when they're replaced or moved and doesn't survive
-	deleting one of them.
+	in, which changes when they're replaced or moved, doesn't survive
+	deleting one of them, and isn't the same every time a place is opened.
+
+	None of this is certain: Studio doesn't serialize an asset to the same
+	bytes every time either, so an asset may match nothing it was synced as,
+	or something a sibling's file was synced as long ago. The server compares
+	what assets hold with the files, and has the layout computed again with
+	any asset it finds in another file added as synced with that file.
 
 	Known names that are left over stay free, so that new assets don't take
 	the file of an asset Studio doesn't have.

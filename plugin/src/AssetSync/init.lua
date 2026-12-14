@@ -629,17 +629,26 @@ end
 
 --[[
 	Computes the layout again, now that the server found assets in Studio to
-	be files that this place never synced.
+	be what files with other paths hold.
 
-	An asset gets into Studio without being synced through Team Create, or
-	when the place is published from another one. If its file arrives as well,
-	nothing about their names tells that the two belong together, so the asset
-	got a path that leaves the file alone. Syncing that way copies each to the
-	other side, and there are two of the asset from then on.
+	Siblings that share a name are told apart by what they were last synced
+	as. Studio doesn't serialize an asset to the same bytes every time a
+	place is opened, though: it has an instance's children in another order,
+	for one. All that's left to go by then is the order the siblings are in,
+	which changes just as easily, so they end up with each other's files.
+	Syncing that way writes each over a file that isn't its own, or replaces
+	it with one.
+
+	An asset also gets into Studio without being synced, through Team Create
+	or when the place is published from another one. If its file arrives as
+	well, nothing about their names tells that the two belong together, so the
+	asset got a path that leaves the file alone. Syncing that way copies each
+	to the other side, and there are two of the asset from then on.
 
 	The files are added to what the place is known to have synced, as synced
-	with what their assets serialize to, which is what gives an asset its file.
-	`matches` lists the path of each file and the hash of its asset.
+	with what their assets serialize to, which is what gives an asset its file
+	whatever was known about it before. `matches` lists the path of each file
+	and the hash of its asset.
 ]]
 function AssetSync:__layoutWithMatches(container, known, results, matches: { { path: string, hash: string } })
 	for _, match in matches do
@@ -807,9 +816,11 @@ function AssetSync:__initialSync(container)
 	index()
 	local plan = makePlan()
 
-	-- Some of Studio's assets may turn out to be files this place never
-	-- synced, which only shows once the server compared them. They're given
-	-- the paths of their files before anything is synced, or each would be
+	-- Some of Studio's assets may turn out to be what files with other paths
+	-- hold, which only shows once the server compared them: siblings that
+	-- share a name and got each other's files, and assets this place never
+	-- synced. They're given the paths of their files before anything is
+	-- synced, or they would be written over files that aren't theirs, or
 	-- copied to the other side as if they were two assets. Servers that don't
 	-- look for them never report any.
 	for _ = 1, MAX_MATCH_ROUNDS do
@@ -829,7 +840,7 @@ function AssetSync:__initialSync(container)
 		end
 
 		Log.info(
-			"{} assets in {} are already in Studio and on disk, though this place didn't sync them before",
+			"{} assets in {} are what files with other names hold, and go by those names now",
 			#matches,
 			container.path
 		)
