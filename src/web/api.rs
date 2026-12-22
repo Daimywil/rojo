@@ -233,6 +233,14 @@ impl ApiService {
             }
         };
 
+        if let Err(message) = self.check_subscription(
+            request.uri().query(),
+            input_cursor,
+            self.serve_session.message_queue().cursor(),
+        ) {
+            return msgpack(ErrorResponse::bad_request(message), StatusCode::BAD_REQUEST);
+        }
+
         // Upgrade the connection to WebSocket
         let (response, websocket) = match upgrade(request, None) {
             Ok(result) => result,
@@ -269,6 +277,31 @@ impl ApiService {
         });
 
         response
+    }
+
+    /// Refuses clients that got their cursor from another server. They would
+    /// wait for changes that this server never counts up to, or miss the ones
+    /// from before. Older plugins don't say which session they're in.
+    fn check_subscription(
+        &self,
+        query: Option<&str>,
+        input_cursor: u32,
+        cursor: u32,
+    ) -> Result<(), &'static str> {
+        let session_id = self.serve_session.session_id().to_string();
+        let is_other_session = query
+            .unwrap_or_default()
+            .split('&')
+            .filter_map(|pair| pair.strip_prefix("sessionId="))
+            .any(|id| id != session_id);
+
+        if is_other_session {
+            Err("Wrong session ID")
+        } else if input_cursor > cursor {
+            Err("The message cursor is from another session")
+        } else {
+            Ok(())
+        }
     }
 
     /// Lists the asset directories that are synced into instances of the
@@ -311,6 +344,14 @@ impl ApiService {
                 );
             }
         };
+
+        if let Err(message) = self.check_subscription(
+            request.uri().query(),
+            input_cursor,
+            self.serve_session.asset_store().messages().cursor(),
+        ) {
+            return msgpack(ErrorResponse::bad_request(message), StatusCode::BAD_REQUEST);
+        }
 
         let (response, websocket) = match upgrade(request, None) {
             Ok(result) => result,

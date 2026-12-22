@@ -4,6 +4,8 @@
 * Added `Vfs::cached`, a view of a `Vfs` that reads everything at most once and answers which files exist from directory listings.
 * `Vfs` no longer does one operation at a time, so files can be read from several threads at once.
 * **Breaking:** Removed `Vfs::lock` and `VfsLock`, since there's no lock to hold anymore.
+* Added `Vfs::check_watches`, which finds watched directories that were deleted, or replaced by another with the same name, and watches the new one.
+* **Breaking:** Added `VfsEvent::Rescan`, for when the watcher says that it lost events.
 
 # 0.4.0 (2026-07-01)
 * Added `Vfs::canonicalize`. [#1201]

@@ -1327,6 +1327,7 @@ dependencies = [
  "notify",
  "serde",
  "tempfile",
+ "winapi-util",
 ]
 
 [[package]]
@@ -2062,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "rojo"
-version = "7.7.2"
+version = "7.7.3"
 dependencies = [
  "anyhow",
  "backtrace",

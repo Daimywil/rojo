@@ -283,10 +283,10 @@ mod test {
 
         for path in ["missing", "a/b/missing.txt", "missing/file.txt"] {
             let path = dir.path().join(path);
-            assert!(not_found_kind(cached.metadata(&path)), "{path:?}");
-            assert!(not_found_kind(cached.read(&path)), "{path:?}");
-            assert!(not_found_kind(cached.canonicalize(&path)), "{path:?}");
-            assert!(not_found_kind(cached.read_dir(&path)), "{path:?}");
+            assert!(not_found_kind(cached.metadata(&path)), "{:?}", path);
+            assert!(not_found_kind(cached.read(&path)), "{:?}", path);
+            assert!(not_found_kind(cached.canonicalize(&path)), "{:?}", path);
+            assert!(not_found_kind(cached.read_dir(&path)), "{:?}", path);
         }
         assert!(cached.read_dir(dir.path().join("a/b/file.txt")).is_err());
     }

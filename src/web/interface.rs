@@ -11,6 +11,7 @@ use rbx_dom_weak::{
     types::{Ref, Variant, VariantType},
     Ustr, UstrMap,
 };
+use rbx_reflection::DataType;
 use serde::{Deserialize, Serialize};
 use strum::Display;
 
@@ -58,6 +59,11 @@ impl<'a> SubscribeMessage<'a> {
             .updated
             .into_iter()
             .map(|update| {
+                let instance = tree.get_instance(update.id);
+                let class_name = update
+                    .changed_class_name
+                    .or_else(|| Some(instance?.class_name()));
+
                 let changed_metadata = update
                     .changed_metadata
                     .as_ref()
@@ -66,6 +72,16 @@ impl<'a> SubscribeMessage<'a> {
                 let changed_properties = update
                     .changed_properties
                     .into_iter()
+                    .map(|(key, value)| {
+                        // The plugin can't see that a property was removed,
+                        // since a Lua table doesn't keep a key without a value.
+                        // References set by attributes can also be reported as
+                        // removed while they got another value.
+                        let value = value
+                            .or_else(|| instance?.properties().get(&key).cloned())
+                            .or_else(|| default_property(class_name?, key));
+                        (key, value)
+                    })
                     .filter(|(_key, value)| property_filter(value.as_ref()))
                     .collect();
 
@@ -87,6 +103,24 @@ impl<'a> SubscribeMessage<'a> {
     }
 }
 
+/// The value a property has when nothing sets it.
+fn default_property(class_name: Ustr, property: Ustr) -> Option<Variant> {
+    let database = rbx_reflection_database::get().ok()?;
+    let class = database.classes.get(class_name.as_str())?;
+
+    if let Some(default) = database.find_default_property(class, &property) {
+        return Some(default.clone());
+    }
+
+    let descriptor = database
+        .superclasses_iter(class)
+        .find_map(|class| class.properties.get(property.as_str()))?;
+    match descriptor.data_type {
+        DataType::Value(VariantType::Ref) => Some(Variant::Ref(Ref::none())),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceUpdate {
@@ -94,8 +128,8 @@ pub struct InstanceUpdate {
     pub changed_name: Option<String>,
     pub changed_class_name: Option<Ustr>,
 
-    // TODO: Transform from UstrMap<String, Option<_>> to something else, since
-    // null will get lost when decoding from JSON in some languages.
+    // `None` for properties that were removed and whose default isn't known,
+    // which gets lost when decoding it in some languages.
     #[serde(default)]
     pub changed_properties: UstrMap<Option<Variant>>,
     pub changed_metadata: Option<InstanceMetadata>,

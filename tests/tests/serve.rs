@@ -17,7 +17,9 @@ use crate::rojo_test::{
     serve_util::{deserialize_msgpack, run_serve_test, serialize_to_xml_model, TestServeSession},
 };
 
-use librojo::web_api::{InstanceUpdate, SerializeResponse, SocketPacketType, WriteRequest};
+use librojo::web_api::{
+    InstanceUpdate, SerializeResponse, SocketPacketBody, SocketPacketType, WriteRequest,
+};
 
 #[test]
 fn rejects_dns_rebinding_requests() {
@@ -1293,5 +1295,114 @@ fn added_and_removed_before_subscribing() {
             .get_api_socket_packet(SocketPacketType::Messages, 0)
             .unwrap();
         wait_for_paths(&session, root_id, &paths);
+    });
+}
+
+/// A clean build deletes the directory that is watched, which takes the watch
+/// with it. The one that is made after it has to be watched as well.
+#[test]
+fn watched_directory_that_is_replaced() {
+    run_serve_test("scripts", |session, _redactions| {
+        let root_id = session.get_api_rojo().unwrap().root_instance_id;
+        let src = session.path().join("src");
+        let foo = src.join("foo.lua");
+
+        // Nothing notices that it was gone, unless it was for a while.
+        for pause in [0, 2500] {
+            fs::remove_dir_all(&src).unwrap();
+            thread::sleep(Duration::from_millis(pause));
+
+            let recreated = format!("return 'recreated {pause}'");
+            create_dir_when_deleted(&src);
+            fs::write(&foo, &recreated).unwrap();
+            wait_for_source(&session, root_id, "foo", &recreated);
+
+            // Enough time to find out that it's another directory.
+            thread::sleep(Duration::from_millis(2500));
+            let changed = format!("return 'changed {pause}'");
+            fs::write(&foo, &changed).unwrap();
+            wait_for_source(&session, root_id, "foo", &changed);
+        }
+    });
+}
+
+/// Windows only lets go of a deleted directory once nothing has it open
+/// anymore, which can be a moment later.
+fn create_dir_when_deleted(path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Err(err) = fs::create_dir(path) {
+        assert!(Instant::now() < deadline, "{err}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The cursor counts the changes of one server. A plugin that comes with that
+/// of another one would wait for changes that it never hears about.
+#[test]
+fn sockets_refuse_clients_of_another_session() {
+    use hyper_tungstenite::tungstenite::connect;
+
+    run_serve_test("empty", |session, _redactions| {
+        let session_id = session.get_api_rojo().unwrap().session_id;
+        let connects =
+            |path: &str| connect(format!("ws://localhost:{}/api/{path}", session.port())).is_ok();
+
+        for socket in ["socket", "assets/socket"] {
+            assert!(connects(&format!("{socket}/0")));
+            assert!(connects(&format!("{socket}/0?sessionId={session_id}")));
+            assert!(!connects(&format!("{socket}/50")));
+            assert!(!connects(&format!(
+                "{socket}/0?sessionId=00000000-0000-0000-0000-000000000000"
+            )));
+        }
+    });
+}
+
+/// Properties go back to their defaults when a file no longer sets them. A
+/// plugin can't see a property without a value.
+#[test]
+fn removed_properties_get_their_defaults() {
+    run_serve_test("scripts", |session, _redactions| {
+        let root_id = session.get_api_rojo().unwrap().root_instance_id;
+        let model = session.path().join("src/model.model.json");
+        fs::write(
+            &model,
+            r#"{
+                "className": "Part",
+                "properties": { "Transparency": 0.5, "Anchored": true },
+                "attributes": { "Speed": 5 }
+            }"#,
+        )
+        .unwrap();
+        let has_model = || {
+            let response = session.get_api_read(root_id).unwrap();
+            let has_model = response.instances.values().any(|inst| inst.name == "model");
+            has_model
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !has_model() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        fs::write(&model, r#"{ "className": "Part" }"#).unwrap();
+        let packet = session
+            .get_api_socket_packet(SocketPacketType::Messages, 1)
+            .unwrap();
+
+        let SocketPacketBody::Messages(body) = packet.body;
+        let changed = &body.messages[0].updated[0].changed_properties;
+        assert_eq!(
+            changed.get(&ustr("Transparency")),
+            Some(&Some(Variant::Float32(0.0)))
+        );
+        assert_eq!(
+            changed.get(&ustr("Anchored")),
+            Some(&Some(Variant::Bool(false)))
+        );
+        assert_eq!(
+            changed.get(&ustr("Attributes")),
+            Some(&Some(Variant::Attributes(Default::default())))
+        );
     });
 }

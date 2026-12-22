@@ -278,7 +278,13 @@ pub enum ServeSessionError {
 mod test {
     use super::*;
 
-    use memofs::StdBackend;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use memofs::{InMemoryFs, StdBackend, VfsEvent, VfsSnapshot};
+    use rbx_dom_weak::{types::Variant, ustr};
 
     #[test]
     fn tree_is_keyed_by_canonical_paths() {
@@ -307,5 +313,73 @@ mod test {
             project_file.display(),
             canonical.display(),
         );
+    }
+
+    fn module_source(session: &ServeSession) -> String {
+        let tree = session.tree();
+        let source = tree
+            .descendants(tree.get_root_id())
+            .find(|instance| instance.name() == "module")
+            .and_then(|instance| instance.properties().get(&ustr("Source")).cloned());
+
+        match source {
+            Some(Variant::String(source)) => source,
+            other => panic!("The module has {other:?} as its source"),
+        }
+    }
+
+    /// Serves a module and then changes it without an event for it, like when a
+    /// file watcher can't keep up. Other events are raised instead. Returns
+    /// whether the change was noticed.
+    fn change_without_event(events: Vec<VfsEvent>) -> bool {
+        let project = r#"{ "name": "test", "tree": { "$path": "src" } }"#;
+        let mut imfs = InMemoryFs::new();
+        imfs.load_snapshot(
+            "/game",
+            VfsSnapshot::dir([
+                ("default.project.json", VfsSnapshot::file(project)),
+                (
+                    "src",
+                    VfsSnapshot::dir([
+                        ("module.luau", VfsSnapshot::file("return 'old'")),
+                        ("other.txt", VfsSnapshot::file("")),
+                    ]),
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let session = ServeSession::new(Vfs::new(imfs.clone()), Path::new("/game")).unwrap();
+        assert_eq!(module_source(&session), "return 'old'");
+
+        imfs.load_snapshot("/game/src/module.luau", VfsSnapshot::file("return 'new'"))
+            .unwrap();
+        for event in events {
+            imfs.raise_event(event);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if module_source(&session) == "return 'new'" {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn a_burst_of_events_is_checked_for_lost_ones() {
+        let other = || VfsEvent::Write("/game/src/other.txt".into());
+
+        assert!(change_without_event((0..300).map(|_| other()).collect()));
+
+        // Comparing everything takes a while, so ordinary changes don't.
+        assert!(!change_without_event((0..5).map(|_| other()).collect()));
+    }
+
+    #[test]
+    fn a_watcher_that_lost_events_has_everything_compared() {
+        assert!(change_without_event(vec![VfsEvent::Rescan]));
     }
 }

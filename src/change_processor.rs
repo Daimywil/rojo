@@ -29,6 +29,15 @@ const ASSET_RESCAN_INTERVAL: Duration = Duration::from_secs(30);
 /// How often what asset sync remembers is saved, if it changed.
 const ASSET_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How often to check that the watched directories are still the same ones.
+const WATCH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// File watchers don't say when they dropped events. They only do when so much
+/// changes at once that they can't keep up, so everything is compared again
+/// after this many events, once nothing changed for a while.
+const EVENTS_BEFORE_RESYNC: usize = 200;
+const QUIET_BEFORE_RESYNC: Duration = Duration::from_secs(1);
+
 /// How long to wait before trying again to read something that couldn't be read.
 /// Every next try waits twice as long, up to the maximum.
 const FIRST_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -86,6 +95,7 @@ impl ChangeProcessor {
         // so often makes sure Studio still hears about every change.
         let asset_rescan_ticker = crossbeam_channel::tick(ASSET_RESCAN_INTERVAL);
         let asset_flush_ticker = crossbeam_channel::tick(ASSET_FLUSH_INTERVAL);
+        let watch_check_ticker = crossbeam_channel::tick(WATCH_CHECK_INTERVAL);
 
         let mut task = JobThreadContext {
             tree,
@@ -93,6 +103,7 @@ impl ChangeProcessor {
             message_queue,
             asset_store,
             retries: HashMap::new(),
+            burst: Burst::default(),
         };
 
         let job_thread = jod_thread::Builder::new()
@@ -102,12 +113,13 @@ impl ChangeProcessor {
 
                 loop {
                     let retry_timer = task
-                        .next_retry()
+                        .next_wake_up()
                         .map_or_else(crossbeam_channel::never, crossbeam_channel::at);
 
                     select! {
                         recv(retry_timer) -> _ => {
                             task.handle_retries();
+                            task.resync_after_burst();
                         },
                         recv(vfs_receiver) -> event => {
                             // Bursts of changes, like a git checkout, are handled
@@ -121,6 +133,9 @@ impl ChangeProcessor {
                         },
                         recv(asset_rescan_ticker) -> _ => {
                             task.asset_store.rescan_all();
+                        },
+                        recv(watch_check_ticker) -> _ => {
+                            task.vfs.check_watches();
                         },
                         recv(asset_flush_ticker) -> _ => {
                             task.asset_store.flush();
@@ -170,6 +185,43 @@ struct JobThreadContext {
 
     /// The paths that couldn't be handled yet.
     retries: HashMap<PathBuf, Retry>,
+
+    burst: Burst,
+}
+
+/// Counts the events that arrive close together.
+#[derive(Default)]
+struct Burst {
+    events: usize,
+    last_event: Option<Instant>,
+
+    /// Whether events were lost for sure.
+    lost_events: bool,
+}
+
+impl Burst {
+    fn add(&mut self, events: &[VfsEvent]) {
+        let now = Instant::now();
+        let is_over = self
+            .last_event
+            .is_none_or(|last| now.duration_since(last) >= QUIET_BEFORE_RESYNC);
+        if is_over && self.resync_due().is_none() {
+            self.events = 0;
+        }
+
+        self.events += events.len();
+        self.last_event = Some(now);
+        self.lost_events |= events.iter().any(|event| matches!(event, VfsEvent::Rescan));
+    }
+
+    /// When everything has to be compared again, if it has to.
+    fn resync_due(&self) -> Option<Instant> {
+        if self.lost_events || self.events >= EVENTS_BEFORE_RESYNC {
+            self.last_event.map(|last| last + QUIET_BEFORE_RESYNC)
+        } else {
+            None
+        }
+    }
 }
 
 /// Canonicalizes a path from a filesystem event even if it no longer exists,
@@ -500,8 +552,43 @@ impl JobThreadContext {
         }
     }
 
-    fn next_retry(&self) -> Option<Instant> {
-        self.retries.values().map(|retry| retry.due).min()
+    fn next_wake_up(&self) -> Option<Instant> {
+        self.retries
+            .values()
+            .map(|retry| retry.due)
+            .chain(self.burst.resync_due())
+            .min()
+    }
+
+    /// Compares the whole tree with the files, for the events that got lost in
+    /// a burst of them.
+    fn resync_after_burst(&mut self) {
+        if self
+            .burst
+            .resync_due()
+            .is_none_or(|due| due > Instant::now())
+        {
+            return;
+        }
+        self.burst = Burst::default();
+
+        let root_path = {
+            let tree = self.tree.lock().unwrap();
+            let root = tree.root();
+            let source = root.metadata().instigating_source.as_ref();
+            source.map(|source| source.path().to_path_buf())
+        };
+
+        if let Some(path) = root_path {
+            let vfs = self.vfs.cached();
+            let mut batch = Batch::default();
+            self.apply_patches(&vfs, path, &mut batch);
+
+            if !batch.applied_patches.is_empty() {
+                log::info!("Synced changes that the file watcher missed");
+            }
+            self.finish_batch(batch);
+        }
     }
 
     fn handle_retries(&mut self) {
@@ -523,6 +610,8 @@ impl JobThreadContext {
     }
 
     fn handle_vfs_events(&mut self, events: Vec<VfsEvent>) {
+        self.burst.add(&events);
+
         // Update the VFS immediately with the events.
         for event in &events {
             log::trace!("Vfs event: {:?}", event);
@@ -562,10 +651,14 @@ impl JobThreadContext {
             }
         }
 
+        // Everything is read once for all of the events, or a change to many
+        // files in one directory would list it for each of them. Whatever
+        // changes from here on has an event that is handled later.
+        let vfs = self.vfs.cached();
         let mut batch = Batch::default();
         for (event, owned) in events.into_iter().zip(owned) {
             if !owned {
-                self.handle_vfs_event(event, &mut batch);
+                self.handle_vfs_event(&vfs, event, &mut batch);
             }
         }
 
@@ -584,19 +677,15 @@ impl JobThreadContext {
         self.message_queue.push_messages(&batch.applied_patches);
     }
 
-    fn handle_vfs_event(&mut self, event: VfsEvent, batch: &mut Batch) {
-        // Instances that come from the same files, like the two halves of a
-        // directory split with `$realm`, only have to read them once.
-        let vfs = self.vfs.cached();
-
+    fn handle_vfs_event(&mut self, vfs: &Vfs, event: VfsEvent, batch: &mut Batch) {
         // For a given VFS event, we might have many changes to different parts
         // of the tree. Calculate and apply all of these changes.
         match event {
             VfsEvent::Create(path) | VfsEvent::Write(path) => {
                 // By now, the path or the directories it was in can be gone
                 // again.
-                if let Some(path) = canonicalize_event_path(&vfs, &path) {
-                    self.apply_patches(&vfs, path, batch);
+                if let Some(path) = canonicalize_event_path(vfs, &path) {
+                    self.apply_patches(vfs, path, batch);
                 }
             }
             VfsEvent::Remove(path) => {
@@ -604,10 +693,11 @@ impl JobThreadContext {
                 // the parent path safely and then append the removed path's file name.
                 let parent = path.parent().unwrap();
                 let file_name = path.file_name().unwrap();
-                if let Some(parent) = canonicalize_event_path(&vfs, parent) {
-                    self.apply_patches(&vfs, parent.join(file_name), batch);
+                if let Some(parent) = canonicalize_event_path(vfs, parent) {
+                    self.apply_patches(vfs, parent.join(file_name), batch);
                 }
             }
+            VfsEvent::Rescan => {}
             _ => {
                 log::warn!("Unhandled VFS event: {:?}", event);
             }

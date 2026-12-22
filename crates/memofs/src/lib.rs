@@ -86,6 +86,10 @@ pub trait VfsBackend: sealed::Sealed + Send + Sync + 'static {
     fn event_receiver(&self) -> crossbeam_channel::Receiver<VfsEvent>;
     fn watch(&self, path: &Path) -> io::Result<()>;
     fn unwatch(&self, path: &Path) -> io::Result<()>;
+
+    /// Restores the watches that stopped working. Backends whose watches can't
+    /// do that have nothing to check.
+    fn check_watches(&self) {}
 }
 
 /// Vfs equivalent to [`std::fs::DirEntry`][std::fs::DirEntry].
@@ -146,6 +150,9 @@ pub enum VfsEvent {
     Create(PathBuf),
     Write(PathBuf),
     Remove(PathBuf),
+
+    /// The watcher lost events, so anything can have changed.
+    Rescan,
 }
 
 /// A virtual filesystem with a configurable backend.
@@ -386,6 +393,15 @@ impl Vfs {
     }
 
     /// Retrieve a handle to the event receiver for this `Vfs`.
+    /// Checks whether the directories that are watched are still the ones that
+    /// were there when watching them started, which has to be done every now and
+    /// then. A directory that was deleted takes its watch with it, also when
+    /// another one takes its place. Sends events for the ones that are gone or
+    /// new, and watches the new ones.
+    pub fn check_watches(&self) {
+        self.backend.check_watches();
+    }
+
     #[inline]
     pub fn event_receiver(&self) -> crossbeam_channel::Receiver<VfsEvent> {
         self.backend.event_receiver()

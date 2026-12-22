@@ -62,6 +62,14 @@ Making a new release? Simply add the new header with the version and date undern
 * Fixed modules staying on the wrong side of a directory split with `$realm`, or disappearing, when a `Server` folder in them came or went, or when a directory that holds one became a module or stopped being one.
 * Fixed `rojo serve` crashing when the project file is deleted. The last version is served until the file is back.
 * Fixed `rojo serve` crashing when something was added and removed again before a plugin that was still connecting heard about it.
+* Fixed files no longer syncing after the directory a `$path` points to was deleted and made again, like a build tool that clears its output directory does. The new directory wasn't watched.
+* When very many files change at once, Windows drops some of the changes without saying so. Rojo now compares all files with what it knows once such a burst is over, and syncs what it missed.
+* Changing many files in a directory with thousands of them syncs many times faster, since the directory is only listed once for all of them.
+* A plugin that connects again to a server that was restarted in the meantime is now refused, and starts over, instead of missing changes because it counts from the old server's.
+* Properties removed from a file now go back to their default in Studio instead of keeping their last value, and references that point to nothing, or to something else, are updated as well.
+* Fixed scripts keeping their old source when Studio fails to write the new one, for example because the script is being edited. The plugin tries again, and warns if it doesn't work.
+* A change that the plugin can't apply no longer keeps the changes after it from being applied. The plugin then compares everything with the server and applies what's missing.
+* Fixed changes overtaking each other in the plugin when applying one takes a while, which could leave the older one in Studio.
 
 [#1333]: https://github.com/rojo-rbx/rojo/pull/1333
 
