@@ -1,4 +1,8 @@
-use std::{collections::HashMap, fs, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    fs, thread,
+    time::{Duration, Instant},
+};
 
 use insta::{assert_snapshot, assert_yaml_snapshot, with_settings};
 use rbx_dom_weak::{
@@ -997,5 +1001,69 @@ fn realm() {
             root_id,
             &[beside, client, shared, server_beside, server],
         );
+    });
+}
+
+/// Changes that arrive together are handled together, and nothing may get lost
+/// between files that are created, changed and deleted again.
+#[test]
+fn burst_of_changes() {
+    run_serve_test("realm", |session, _redactions| {
+        let root_id = session.get_api_rojo().unwrap().root_instance_id;
+        let src = session.path().join("src");
+        let mut expected: Vec<String> = [
+            "ReplicatedStorage/Modules/Both/Client/ClientModule",
+            "ReplicatedStorage/Modules/Both/Shared/SharedModule",
+            "ReplicatedStorage/Modules/SharedOnly/OtherModule",
+            "ServerScriptService/Modules/Both/Server/ServerModule",
+        ]
+        .map(str::to_owned)
+        .into();
+
+        for index in 0..20 {
+            let folder = src.join(format!("Burst{index:02}"));
+            fs::create_dir_all(folder.join("Server")).unwrap();
+            for version in 0..3 {
+                let source = format!("return {version}");
+                fs::write(folder.join("Shared.luau"), &source).unwrap();
+                fs::write(folder.join("Server/Secret.luau"), &source).unwrap();
+                fs::write(src.join("Both/Shared/SharedModule.luau"), &source).unwrap();
+            }
+
+            if index % 2 == 0 {
+                fs::remove_dir_all(&folder).unwrap();
+            } else {
+                expected.push(format!("ReplicatedStorage/Modules/Burst{index:02}/Shared"));
+                expected.push(format!(
+                    "ServerScriptService/Modules/Burst{index:02}/Server/Secret"
+                ));
+            }
+        }
+
+        expected.sort();
+        let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+        wait_for_paths(&session, root_id, &expected);
+
+        // The last version of every file is the one that's kept.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let response = session.get_api_read(root_id).unwrap();
+            let outdated: Vec<_> = response
+                .instances
+                .values()
+                .filter(|instance| {
+                    ["Shared", "Secret", "SharedModule"].contains(&instance.name.as_ref())
+                        && instance.class_name == "ModuleScript"
+                })
+                .filter(|instance| !format!("{:?}", instance.properties).contains("return 2"))
+                .map(|instance| instance.name.to_string())
+                .collect();
+
+            if outdated.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Outdated: {outdated:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
     });
 }

@@ -4,6 +4,7 @@ use memofs::{IoResultExt, Vfs, VfsEvent};
 use rbx_dom_weak::types::{Ref, Variant};
 use std::path::{Path, PathBuf};
 use std::{
+    collections::HashSet,
     fs,
     sync::{Arc, Mutex},
     time::Duration,
@@ -205,16 +206,80 @@ fn leads_to_server_folder(vfs: &Vfs, base: &Path, path: &Path) -> bool {
         || holds_server_folder(vfs, path)
 }
 
+/// Finds the instances that a new `Server` folder has to be added to when a
+/// project splits a directory with `$realm`.
+///
+/// The server's part of the tree has no instance for a directory without a
+/// `Server` folder, so the nearest ancestor of a path in it can be further
+/// up than the one in the shared part.
+fn server_ids_above(
+    tree: &RojoTree,
+    vfs: &Vfs,
+    found_path: &Path,
+    path: &Path,
+    found_ids: &[Ref],
+) -> Vec<Ref> {
+    let in_realm = |ids: &[Ref], realm: Realm| -> Vec<Ref> {
+        ids.iter()
+            .copied()
+            .filter(|&id| {
+                tree.get_metadata(id)
+                    .is_some_and(|metadata| metadata.realm() == Some(realm))
+            })
+            .collect()
+    };
+
+    if in_realm(found_ids, Realm::Shared).is_empty()
+        || !in_realm(found_ids, Realm::Server).is_empty()
+        || !leads_to_server_folder(vfs, found_path, path)
+    {
+        return Vec::new();
+    }
+
+    found_path
+        .ancestors()
+        .skip(1)
+        .map(|ancestor| in_realm(tree.get_ids_at_path(ancestor), Realm::Server))
+        .find(|ids| !ids.is_empty())
+        .unwrap_or_default()
+}
+
+/// What came of a burst of events that is handled together.
+#[derive(Default)]
+struct Batch {
+    applied_patches: Vec<AppliedPatchSet>,
+
+    /// The instances that were snapshotted again since the last of the events,
+    /// which makes everything in them up to date.
+    up_to_date: HashSet<Ref>,
+}
+
+impl Batch {
+    /// Whether nothing has to be done for an instance, because it or an
+    /// instance around it was already updated or because it's gone.
+    fn is_up_to_date(&self, tree: &RojoTree, id: Ref) -> bool {
+        let mut current = id;
+
+        while let Some(instance) = tree.get_instance(current) {
+            if self.up_to_date.contains(&current) {
+                return true;
+            }
+            current = instance.parent();
+        }
+
+        tree.get_instance(id).is_none()
+    }
+}
+
 impl JobThreadContext {
     /// Computes and applies patches to the DOM for a given file path.
     ///
     /// This function finds the nearest ancestor to the given path that has associated instances
     /// in the tree.
     /// It then computes and applies changes for each affected instance ID and
-    /// returns a vector of applied patch sets.
-    fn apply_patches(&self, path: PathBuf) -> Vec<AppliedPatchSet> {
+    /// adds them to the batch.
+    fn apply_patches(&self, vfs: &Vfs, path: PathBuf, batch: &mut Batch) {
         let mut tree = self.tree.lock().unwrap();
-        let mut applied_patches = Vec::new();
 
         // Find the nearest ancestor to this path that has
         // associated instances in the tree. This helps make sure
@@ -238,55 +303,27 @@ impl JobThreadContext {
             }
         };
 
-        affected_ids.extend(self.server_ids_above(&tree, current_path, &path, &affected_ids));
+        affected_ids.extend(server_ids_above(
+            &tree,
+            vfs,
+            current_path,
+            &path,
+            &affected_ids,
+        ));
 
         for id in affected_ids {
-            if let Some(patch) = compute_and_apply_changes(&mut tree, &self.vfs, id) {
+            if batch.is_up_to_date(&tree, id) {
+                continue;
+            }
+
+            if let Some(patch) = compute_and_apply_changes(&mut tree, vfs, id) {
+                batch.up_to_date.insert(id);
+
                 if !patch.is_empty() {
-                    applied_patches.push(patch);
+                    batch.applied_patches.push(patch);
                 }
             }
         }
-
-        applied_patches
-    }
-
-    /// Finds the instances that a new `Server` folder has to be added to when a
-    /// project splits a directory with `$realm`.
-    ///
-    /// The server's part of the tree has no instance for a directory without a
-    /// `Server` folder, so the nearest ancestor of a path in it can be further
-    /// up than the one in the shared part.
-    fn server_ids_above(
-        &self,
-        tree: &RojoTree,
-        found_path: &Path,
-        path: &Path,
-        found_ids: &[Ref],
-    ) -> Vec<Ref> {
-        let in_realm = |ids: &[Ref], realm: Realm| -> Vec<Ref> {
-            ids.iter()
-                .copied()
-                .filter(|&id| {
-                    tree.get_metadata(id)
-                        .is_some_and(|metadata| metadata.realm() == Some(realm))
-                })
-                .collect()
-        };
-
-        if in_realm(found_ids, Realm::Shared).is_empty()
-            || !in_realm(found_ids, Realm::Server).is_empty()
-            || !leads_to_server_folder(&self.vfs, found_path, path)
-        {
-            return Vec::new();
-        }
-
-        found_path
-            .ancestors()
-            .skip(1)
-            .map(|ancestor| in_realm(tree.get_ids_at_path(ancestor), Realm::Server))
-            .find(|ids| !ids.is_empty())
-            .unwrap_or_default()
     }
 
     fn handle_vfs_events(&self, events: Vec<VfsEvent>) {
@@ -318,9 +355,10 @@ impl JobThreadContext {
             .filter(|&index| !owned[index] && !paths[index].as_os_str().is_empty())
             .collect();
         if !unmatched.is_empty() {
+            let vfs = self.vfs.cached();
             let canonical: Vec<PathBuf> = unmatched
                 .iter()
-                .map(|&index| canonicalize_event_path(&self.vfs, &paths[index]).unwrap_or_default())
+                .map(|&index| canonicalize_event_path(&vfs, &paths[index]).unwrap_or_default())
                 .collect();
             let owned_canonical = self.asset_store.handle_fs_changes(&canonical);
             for (position, &index) in unmatched.iter().enumerate() {
@@ -328,40 +366,14 @@ impl JobThreadContext {
             }
         }
 
+        let mut batch = Batch::default();
         for (event, owned) in events.into_iter().zip(owned) {
             if !owned {
-                self.handle_vfs_event(event);
+                self.handle_vfs_event(event, &mut batch);
             }
         }
-    }
 
-    fn handle_vfs_event(&self, event: VfsEvent) {
-        // For a given VFS event, we might have many changes to different parts
-        // of the tree. Calculate and apply all of these changes.
-        let applied_patches = match event {
-            VfsEvent::Create(path) | VfsEvent::Write(path) => {
-                // By now, the path or the directories it was in can be gone
-                // again.
-                canonicalize_event_path(&self.vfs, &path)
-                    .map(|path| self.apply_patches(path))
-                    .unwrap_or_default()
-            }
-            VfsEvent::Remove(path) => {
-                // MemoFS does not track parent removals yet, so we can canonicalize
-                // the parent path safely and then append the removed path's file name.
-                let parent = path.parent().unwrap();
-                let file_name = path.file_name().unwrap();
-                canonicalize_event_path(&self.vfs, parent)
-                    .map(|parent| self.apply_patches(parent.join(file_name)))
-                    .unwrap_or_default()
-            }
-            _ => {
-                log::warn!("Unhandled VFS event: {:?}", event);
-                Vec::new()
-            }
-        };
-
-        if !applied_patches.is_empty() {
+        if !batch.applied_patches.is_empty() {
             // The project file may have gained or lost `$assets` declarations.
             let tree = self.tree.lock().unwrap();
             self.asset_store.refresh_containers(&tree);
@@ -369,7 +381,37 @@ impl JobThreadContext {
 
         // Notify anyone listening to the message queue about the changes we
         // just made.
-        self.message_queue.push_messages(&applied_patches);
+        self.message_queue.push_messages(&batch.applied_patches);
+    }
+
+    fn handle_vfs_event(&self, event: VfsEvent, batch: &mut Batch) {
+        // Instances that come from the same files, like the two halves of a
+        // directory split with `$realm`, only have to read them once.
+        let vfs = self.vfs.cached();
+
+        // For a given VFS event, we might have many changes to different parts
+        // of the tree. Calculate and apply all of these changes.
+        match event {
+            VfsEvent::Create(path) | VfsEvent::Write(path) => {
+                // By now, the path or the directories it was in can be gone
+                // again.
+                if let Some(path) = canonicalize_event_path(&vfs, &path) {
+                    self.apply_patches(&vfs, path, batch);
+                }
+            }
+            VfsEvent::Remove(path) => {
+                // MemoFS does not track parent removals yet, so we can canonicalize
+                // the parent path safely and then append the removed path's file name.
+                let parent = path.parent().unwrap();
+                let file_name = path.file_name().unwrap();
+                if let Some(parent) = canonicalize_event_path(&vfs, parent) {
+                    self.apply_patches(&vfs, parent.join(file_name), batch);
+                }
+            }
+            _ => {
+                log::warn!("Unhandled VFS event: {:?}", event);
+            }
+        }
     }
 
     fn handle_tree_event(&self, patch_set: PatchSet) {

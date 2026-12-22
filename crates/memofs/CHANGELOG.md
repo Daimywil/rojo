@@ -1,6 +1,9 @@
 # memofs Changelog
 
 ## Unreleased Changes
+* Added `Vfs::cached`, a view of a `Vfs` that reads everything at most once and answers which files exist from directory listings.
+* `Vfs` no longer does one operation at a time, so files can be read from several threads at once.
+* **Breaking:** Removed `Vfs::lock` and `VfsLock`, since there's no lock to hold anymore.
 
 # 0.4.0 (2026-07-01)
 * Added `Vfs::canonicalize`. [#1201]

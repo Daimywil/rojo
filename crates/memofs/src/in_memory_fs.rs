@@ -136,7 +136,7 @@ enum Entry {
 }
 
 impl VfsBackend for InMemoryFs {
-    fn read(&mut self, path: &Path) -> io::Result<Vec<u8>> {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
         let inner = self.inner.lock().unwrap();
 
         match inner.entries.get(path) {
@@ -146,7 +146,7 @@ impl VfsBackend for InMemoryFs {
         }
     }
 
-    fn write(&mut self, path: &Path, data: &[u8]) -> io::Result<()> {
+    fn write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap();
 
         inner.load_snapshot(
@@ -157,20 +157,22 @@ impl VfsBackend for InMemoryFs {
         )
     }
 
-    fn exists(&mut self, path: &Path) -> io::Result<bool> {
+    fn exists(&self, path: &Path) -> io::Result<bool> {
         let inner = self.inner.lock().unwrap();
         Ok(inner.entries.contains_key(path))
     }
 
-    fn read_dir(&mut self, path: &Path) -> io::Result<ReadDir> {
+    fn read_dir(&self, path: &Path) -> io::Result<ReadDir> {
         let inner = self.inner.lock().unwrap();
 
         match inner.entries.get(path) {
             Some(Entry::Dir { children }) => {
-                let iter = children
-                    .clone()
-                    .into_iter()
-                    .map(|path| Ok(DirEntry { path }));
+                let iter = children.clone().into_iter().map(|path| {
+                    Ok(DirEntry {
+                        path,
+                        is_file: None,
+                    })
+                });
 
                 Ok(ReadDir {
                     inner: Box::new(iter),
@@ -181,12 +183,12 @@ impl VfsBackend for InMemoryFs {
         }
     }
 
-    fn create_dir(&mut self, path: &Path) -> io::Result<()> {
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap();
         inner.load_snapshot(path.to_path_buf(), VfsSnapshot::empty_dir())
     }
 
-    fn create_dir_all(&mut self, path: &Path) -> io::Result<()> {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap();
         let mut path_buf = path.to_path_buf();
         while let Some(parent) = path_buf.parent() {
@@ -196,7 +198,7 @@ impl VfsBackend for InMemoryFs {
         inner.load_snapshot(path.to_path_buf(), VfsSnapshot::empty_dir())
     }
 
-    fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap();
 
         match inner.entries.get(path) {
@@ -209,7 +211,7 @@ impl VfsBackend for InMemoryFs {
         }
     }
 
-    fn remove_dir_all(&mut self, path: &Path) -> io::Result<()> {
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap();
 
         match inner.entries.get(path) {
@@ -222,7 +224,7 @@ impl VfsBackend for InMemoryFs {
         }
     }
 
-    fn metadata(&mut self, path: &Path) -> io::Result<Metadata> {
+    fn metadata(&self, path: &Path) -> io::Result<Metadata> {
         let inner = self.inner.lock().unwrap();
 
         match inner.entries.get(path) {
@@ -240,7 +242,7 @@ impl VfsBackend for InMemoryFs {
     // Erroneous example: "/Users/../../other/file.txt" -> "/other/file.txt"
     // This is not very robust. We should implement proper path normalization here or otherwise
     // warn if we are missing context and can not fully canonicalize the path correctly.
-    fn canonicalize(&mut self, path: &Path) -> io::Result<PathBuf> {
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         let mut normalized = PathBuf::new();
         for component in path.components() {
             match component {
@@ -265,11 +267,11 @@ impl VfsBackend for InMemoryFs {
         inner.event_receiver.clone()
     }
 
-    fn watch(&mut self, _path: &Path) -> io::Result<()> {
+    fn watch(&self, _path: &Path) -> io::Result<()> {
         Ok(())
     }
 
-    fn unwatch(&mut self, _path: &Path) -> io::Result<()> {
+    fn unwatch(&self, _path: &Path) -> io::Result<()> {
         Ok(())
     }
 }

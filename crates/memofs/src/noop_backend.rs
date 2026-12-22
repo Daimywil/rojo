@@ -14,43 +14,43 @@ impl NoopBackend {
 }
 
 impl VfsBackend for NoopBackend {
-    fn read(&mut self, _path: &Path) -> io::Result<Vec<u8>> {
+    fn read(&self, _path: &Path) -> io::Result<Vec<u8>> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 
-    fn write(&mut self, _path: &Path, _data: &[u8]) -> io::Result<()> {
+    fn write(&self, _path: &Path, _data: &[u8]) -> io::Result<()> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 
-    fn exists(&mut self, _path: &Path) -> io::Result<bool> {
+    fn exists(&self, _path: &Path) -> io::Result<bool> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 
-    fn read_dir(&mut self, _path: &Path) -> io::Result<ReadDir> {
+    fn read_dir(&self, _path: &Path) -> io::Result<ReadDir> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 
-    fn create_dir(&mut self, _path: &Path) -> io::Result<()> {
+    fn create_dir(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 
-    fn create_dir_all(&mut self, _path: &Path) -> io::Result<()> {
+    fn create_dir_all(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 
-    fn remove_file(&mut self, _path: &Path) -> io::Result<()> {
+    fn remove_file(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 
-    fn remove_dir_all(&mut self, _path: &Path) -> io::Result<()> {
+    fn remove_dir_all(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 
-    fn metadata(&mut self, _path: &Path) -> io::Result<Metadata> {
+    fn metadata(&self, _path: &Path) -> io::Result<Metadata> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 
-    fn canonicalize(&mut self, _path: &Path) -> io::Result<PathBuf> {
+    fn canonicalize(&self, _path: &Path) -> io::Result<PathBuf> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 
@@ -58,11 +58,11 @@ impl VfsBackend for NoopBackend {
         crossbeam_channel::never()
     }
 
-    fn watch(&mut self, _path: &Path) -> io::Result<()> {
+    fn watch(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 
-    fn unwatch(&mut self, _path: &Path) -> io::Result<()> {
+    fn unwatch(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("NoopBackend doesn't do anything"))
     }
 }

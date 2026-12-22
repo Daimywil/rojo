@@ -28,6 +28,27 @@ pub use self::sourcemap::SourcemapCommand;
 pub use self::syncback::SyncbackCommand;
 pub use self::upload::UploadCommand;
 
+/// How many threads read files at most. They mostly wait, but each of them takes
+/// time to start.
+const MAX_THREADS: usize = 16;
+
+/// Directories are snapshotted in tasks that nest as deep as the directories do,
+/// and a thread that waits for some tasks runs others on top of them, so the
+/// threads need more room than usual.
+const THREAD_STACK_SIZE: usize = 16 * 1024 * 1024;
+
+fn set_up_thread_pool() {
+    let result = rayon::ThreadPoolBuilder::new()
+        .num_threads(num_cpus::get().min(MAX_THREADS))
+        .stack_size(THREAD_STACK_SIZE)
+        .build_global();
+
+    // Tests run several commands in one process, which share the first pool.
+    if let Err(err) = result {
+        log::trace!("Not setting up the thread pool: {err}");
+    }
+}
+
 /// Command line options that Rojo accepts, defined using the clap crate.
 #[derive(Debug, Parser)]
 #[clap(name = "Rojo", version, about)]
@@ -42,6 +63,8 @@ pub struct Options {
 
 impl Options {
     pub fn run(self) -> anyhow::Result<()> {
+        set_up_thread_pool();
+
         match self.subcommand {
             Subcommand::Init(subcommand) => subcommand.run(),
             Subcommand::Serve(subcommand) => subcommand.run(self.global),

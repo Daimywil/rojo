@@ -1,10 +1,12 @@
 use std::{
     collections::{HashMap, HashSet},
+    io,
     path::Path,
 };
 
 use anyhow::Context;
 use memofs::{DirEntry, Vfs};
+use rayon::prelude::*;
 
 use crate::{
     snapshot::{
@@ -46,18 +48,19 @@ pub fn snapshot_dir_no_meta(
     let passes_filter_rules =
         |child: &DirEntry| !is_path_ignored(&context.path_ignore_rules, child.path());
 
-    let mut snapshot_children = Vec::new();
+    let entries = vfs.read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
 
-    for entry in vfs.read_dir(path)? {
-        let entry = entry?;
+    // Most of the time goes to waiting for files to open. The results keep the
+    // order of the entries, and so does which error is reported.
+    let child_results: Vec<_> = entries
+        .par_iter()
+        .filter(|entry| passes_filter_rules(entry))
+        .map(|entry| snapshot_from_vfs(context, vfs, entry.path()))
+        .collect();
 
-        if !passes_filter_rules(&entry) {
-            continue;
-        }
-
-        if let Some(child_snapshot) = snapshot_from_vfs(context, vfs, entry.path())? {
-            snapshot_children.push(child_snapshot);
-        }
+    let mut snapshot_children = Vec::with_capacity(child_results.len());
+    for child_snapshot in child_results {
+        snapshot_children.extend(child_snapshot?);
     }
 
     let normalized_path = vfs.canonicalize(path)?;

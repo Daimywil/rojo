@@ -94,26 +94,23 @@ impl FsSnapshot {
     ///
     /// This includes removals, but makes no effort to minimize work done.
     pub fn write_to_vfs<P: AsRef<Path>>(&self, base: P, vfs: &Vfs) -> io::Result<()> {
-        let mut lock = vfs.lock();
-
         let base_path = base.as_ref();
         for dir_path in &self.added_dirs {
-            match lock.create_dir_all(base_path.join(dir_path)) {
+            match vfs.create_dir_all(base_path.join(dir_path)) {
                 Ok(_) => (),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(err) => return Err(err),
             };
         }
         for (path, contents) in &self.added_files {
-            lock.write(base_path.join(path), contents)?;
+            vfs.write(base_path.join(path), contents)?;
         }
         for dir_path in &self.removed_dirs {
-            lock.remove_dir_all(base_path.join(dir_path))?;
+            vfs.remove_dir_all(base_path.join(dir_path))?;
         }
         for path in &self.removed_files {
-            lock.remove_file(base_path.join(path))?;
+            vfs.remove_file(base_path.join(path))?;
         }
-        drop(lock);
 
         log::debug!(
             "Wrote {} directories and {} files to the file system",

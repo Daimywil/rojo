@@ -101,12 +101,15 @@ impl ServeSession {
     /// in-memory filesystem layer.
     pub fn new<P: AsRef<Path>>(vfs: Vfs, start_path: P) -> Result<Self, ServeSessionError> {
         let start_time = Instant::now();
-        let start_path = vfs.canonicalize(start_path.as_ref())?;
+
+        // Nothing has to be read twice for the first snapshot.
+        let snapshot_vfs = vfs.cached();
+        let start_path = snapshot_vfs.canonicalize(start_path.as_ref())?;
         let start_path = start_path.as_path();
 
         log::trace!("Starting new ServeSession at path {}", start_path.display());
 
-        let root_project = Project::load_initial_project(&vfs, start_path)?;
+        let root_project = Project::load_initial_project(&snapshot_vfs, start_path)?;
 
         let mut tree = RojoTree::new(InstanceSnapshot::new());
 
@@ -116,7 +119,8 @@ impl ServeSession {
             InstanceContext::with_emit_legacy_scripts(root_project.emit_legacy_scripts);
 
         log::trace!("Generating snapshot of instances from VFS");
-        let snapshot = snapshot_from_vfs(&instance_context, &vfs, start_path)?;
+        let snapshot = snapshot_from_vfs(&instance_context, &snapshot_vfs, start_path)?;
+        drop(snapshot_vfs);
 
         log::trace!("Computing initial patch set");
         let patch_set = compute_patch_set(snapshot, &tree, root_id);

@@ -21,7 +21,9 @@ local FRAME_BUDGET = 0.012
 -- small, since how long a call takes depends on what's being serialized.
 local INITIAL_CONCURRENCY = 4
 local MAX_CONCURRENCY = 64
--- How long a measurement of Studio's usual frame time is trusted for.
+-- How many frames Studio's usual frame time is measured over, and how long that
+-- is trusted for.
+local USUAL_FRAME_SAMPLES = 5
 local USUAL_FRAME_LIFETIME = 10
 
 local usualFrameTime = 0
@@ -43,11 +45,14 @@ export type DeserializeResult = {
 
 local function measureUsualFrameTime(): number
 	if os.clock() - usualFrameMeasuredAt > USUAL_FRAME_LIFETIME then
-		local shortest = math.huge
-		for _ = 1, 3 do
-			shortest = math.min(shortest, task.wait())
+		-- The shortest frame can be far shorter than usual, and every ordinary
+		-- frame would then look like it was slowed down by the work.
+		local samples = table.create(USUAL_FRAME_SAMPLES)
+		for index = 1, USUAL_FRAME_SAMPLES do
+			samples[index] = task.wait()
 		end
-		usualFrameTime = shortest
+		table.sort(samples)
+		usualFrameTime = samples[math.ceil(USUAL_FRAME_SAMPLES / 2)]
 		usualFrameMeasuredAt = os.clock()
 	end
 
@@ -88,10 +93,14 @@ local function spread(count: number, job: (number) -> (), onProgress: ((number) 
 			end
 		end
 
+		-- Whether more calls could have run, which has to be known before they
+		-- run, since they're usually all done by the next frame.
+		local wasLimited = inFlight >= concurrency
+
 		local frameTime = task.wait()
 		if frameTime > longestFrame then
 			concurrency = math.max(1, concurrency // 2)
-		elseif inFlight >= concurrency then
+		elseif wasLimited then
 			concurrency = math.min(MAX_CONCURRENCY, concurrency + 2)
 		end
 

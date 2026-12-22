@@ -53,6 +53,9 @@ Making a new release? Simply add the new header with the version and date undern
 * Asset sync no longer replaces an asset in Studio with its file, as if the place hadn't been saved, only because the asset serializes the way it did at some earlier time. It's compared with the file first, and left alone if nothing about it changed.
 * Added `$realm`, which splits a directory over two places in the tree, so that server code can sit next to the shared and client code it belongs with without being replicated. Use the same `$path` twice, once with `"$realm": "shared"` in `ReplicatedStorage` and once with `"$realm": "server"` in `ServerScriptService`: the server's side gets the folders named `Server`, with the folders above them, and the shared side gets everything else. An instance that isn't a folder, like a module with children, belongs to the server as a whole if there's a `Server` folder in it. `$realm` also holds for the nodes inside of the one that has it, and nodes in the project file itself always stay.
 * Fixed `rojo serve` crashing when a directory with other directories in it is deleted.
+* Projects load several times faster, which matters most for `rojo serve` and `rojo sourcemap` on Windows. Files are read in parallel and only once, also when a project uses the same directory twice, and the listing of a directory now answers which of the files Rojo looks for exist, like `init.luau` and `.meta.json`, instead of trying to open each of them.
+* Files that change together, like in a git checkout or after compiling, are synced as one batch. A directory that many of them are in is only read again once.
+* Fixed connecting taking 10 seconds or more in places with many assets when nothing had changed. Asset sync goes easy on Studio to keep it responsive, but it mistook ordinary frames for slow ones and ended up checking one group of assets per frame.
 
 [#1333]: https://github.com/rojo-rbx/rojo/pull/1333
 

@@ -38,6 +38,7 @@ fn place_setup<P: AsRef<Path>>(input_path: P) -> (TempDir, BuildCommand) {
         watch: false,
         plugin: None,
         output,
+        place: None,
     };
 
     (dir, options)
