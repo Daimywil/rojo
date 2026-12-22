@@ -1,0 +1,29 @@
+{
+  "name": "realm",
+  "tree": {
+    "$className": "Folder",
+    "Shared": {
+      "$path": "src",
+      "$realm": "shared",
+      "Nested": {
+        "$className": "Folder",
+        "Both": {
+          "$path": "src/Both"
+        }
+      }
+    },
+    "Server": {
+      "$path": "src",
+      "$realm": "server",
+      "Nested": {
+        "$className": "Folder",
+        "Both": {
+          "$path": "src/Both"
+        },
+        "Declared": {
+          "$path": "server/Declared.luau"
+        }
+      }
+    }
+  }
+}

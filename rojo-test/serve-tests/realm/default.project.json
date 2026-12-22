@@ -1,0 +1,18 @@
+{
+  "name": "realm",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "Modules": {
+        "$path": "src",
+        "$realm": "shared"
+      }
+    },
+    "ServerScriptService": {
+      "Modules": {
+        "$path": "src",
+        "$realm": "server"
+      }
+    }
+  }
+}

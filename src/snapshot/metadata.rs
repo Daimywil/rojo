@@ -16,6 +16,8 @@ use crate::{
     RojoRef,
 };
 
+use super::Realm;
+
 /// Rojo-specific metadata that can be associated with an instance or a snapshot
 /// of an instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,6 +177,16 @@ impl InstanceMetadata {
     }
 }
 
+impl InstanceMetadata {
+    /// The realm whose part of its files the instance holds, if they are split.
+    pub fn realm(&self) -> Option<Realm> {
+        match &self.instigating_source {
+            Some(InstigatingSource::ProjectNode { node, .. }) if node.realm.is_some() => node.realm,
+            _ => self.context.realm,
+        }
+    }
+}
+
 impl Default for InstanceMetadata {
     fn default() -> Self {
         Self::new()
@@ -193,6 +205,11 @@ pub struct InstanceContext {
     /// `$assets` of its nodes name directories for.
     #[serde(default, skip_serializing_if = "places_are_empty")]
     pub places: Arc<BTreeMap<String, BTreeSet<u64>>>,
+
+    /// The realm whose part of the snapshot is taken, for instances inside of
+    /// a project node with `$realm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm: Option<Realm>,
 }
 
 fn places_are_empty(places: &Arc<BTreeMap<String, BTreeSet<u64>>>) -> bool {
@@ -206,6 +223,7 @@ impl InstanceContext {
             emit_legacy_scripts: emit_legacy_scripts_default().unwrap(),
             sync_rules: Vec::new(),
             places: Arc::default(),
+            realm: None,
         }
     }
 
@@ -255,6 +273,14 @@ impl InstanceContext {
     pub fn set_places(&mut self, places: &BTreeMap<String, BTreeSet<u64>>) {
         if *self.places != *places {
             self.places = Arc::new(places.clone());
+        }
+    }
+
+    /// The same context for a snapshot of everything, whatever realm it's for.
+    pub fn without_realm(&self) -> Self {
+        Self {
+            realm: None,
+            ..self.clone()
         }
     }
 

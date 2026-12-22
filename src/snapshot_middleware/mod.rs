@@ -67,6 +67,13 @@ pub fn snapshot_from_vfs(
     vfs: &Vfs,
     path: &Path,
 ) -> anyhow::Result<Option<InstanceSnapshot>> {
+    // Which realm an instance belongs to can depend on anything inside of it,
+    // so everything is snapshotted before it's split.
+    if let Some(realm) = context.realm {
+        let snapshot = snapshot_from_vfs(&context.without_realm(), vfs, path)?;
+        return Ok(snapshot.and_then(|snapshot| realm.take(snapshot)));
+    }
+
     let meta = match vfs.metadata(path).with_not_found()? {
         Some(meta) => meta,
         None => return Ok(None),

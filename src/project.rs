@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    glob::IgnorableGlob, json, resolution::UnresolvedValue, snapshot::SyncRule,
+    glob::IgnorableGlob,
+    json,
+    resolution::UnresolvedValue,
+    snapshot::{Realm, SyncRule},
     syncback::SyncbackRules,
 };
 
@@ -442,6 +445,18 @@ pub struct ProjectNode {
     /// spreadsheets (`.csv`).
     #[serde(rename = "$path", skip_serializing_if = "Option::is_none")]
     pub path: Option<PathNode>,
+
+    /// Takes only the part of what `$path` refers to that is for the server, or
+    /// only the part that is shared with clients. Using the same `$path` once
+    /// for each splits a directory over two services.
+    ///
+    /// What's inside of folders named `Server` is for the server, and
+    /// everything else is shared.
+    ///
+    /// This also holds for the nodes inside of this one, unless they have a
+    /// `$realm` of their own.
+    #[serde(rename = "$realm", skip_serializing_if = "Option::is_none", default)]
+    pub realm: Option<Realm>,
 
     /// A directory that this instance's children are two-way synced with as
     /// assets. Edits made in Roblox Studio are written to the directory, and

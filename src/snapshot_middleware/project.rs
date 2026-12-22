@@ -199,6 +199,20 @@ pub fn snapshot_project_node(
     vfs: &Vfs,
     parent_class: Option<&str>,
 ) -> anyhow::Result<Option<InstanceSnapshot>> {
+    // The node is from a project inside of one that uses `$realm`, like that of
+    // a package, so it's split like any other instance in there.
+    if let Some(realm) = context.realm {
+        let snapshot = snapshot_project_node(
+            &context.without_realm(),
+            project_path,
+            instance_name,
+            node,
+            vfs,
+            parent_class,
+        )?;
+        return Ok(snapshot.and_then(|snapshot| realm.take(snapshot)));
+    }
+
     let project_folder = project_path.parent().unwrap();
 
     let mut class_name_from_path = None;
@@ -219,7 +233,14 @@ pub fn snapshot_project_node(
             Cow::Borrowed(path)
         };
 
-        if let Some(snapshot) = snapshot_from_vfs(context, vfs, &full_path)? {
+        if let Some(mut snapshot) = snapshot_from_vfs(context, vfs, &full_path)? {
+            // The project says that this node exists, so it does, even if the
+            // realm has no part in what's in it.
+            if let Some(realm) = node.realm {
+                realm.take_children(&mut snapshot);
+                snapshot.metadata.context.realm = None;
+            }
+
             class_name_from_path = Some(snapshot.class_name);
 
             // Properties from the snapshot are pulled in unchanged, and
@@ -321,11 +342,20 @@ pub fn snapshot_project_node(
     };
 
     for (child_name, child_project_node) in &node.children {
+        // `$realm` also holds for the nodes inside of the one that has it.
+        let child_project_node = match node.realm {
+            Some(realm) if child_project_node.realm.is_none() => Cow::Owned(ProjectNode {
+                realm: Some(realm),
+                ..child_project_node.clone()
+            }),
+            _ => Cow::Borrowed(child_project_node),
+        };
+
         if let Some(child) = snapshot_project_node(
             context,
             project_path,
             child_name,
-            child_project_node,
+            &child_project_node,
             vfs,
             Some(&class_name),
         )? {

@@ -14,7 +14,8 @@ use crate::{
     message_queue::MessageQueue,
     serve_events,
     snapshot::{
-        apply_patch_set, compute_patch_set, AppliedPatchSet, InstigatingSource, PatchSet, RojoTree,
+        apply_patch_set, compute_patch_set, is_server_folder_name, AppliedPatchSet,
+        InstigatingSource, PatchSet, Realm, RojoTree,
     },
     snapshot_middleware::{snapshot_from_vfs, snapshot_project_node},
 };
@@ -149,7 +150,8 @@ struct JobThreadContext {
 /// Canonicalizes a path from a filesystem event even if it no longer exists,
 /// by canonicalizing its closest existing ancestor. Files in asset directories
 /// are written through temporary files, which are usually gone by the time
-/// their events arrive.
+/// their events arrive, and so are the directories of files that were deleted
+/// together with them.
 fn canonicalize_event_path(vfs: &Vfs, path: &Path) -> Option<PathBuf> {
     let mut existing = path;
     let mut missing = Vec::new();
@@ -181,6 +183,28 @@ fn is_script_file(path: &Path) -> bool {
     )
 }
 
+/// Whether a changed path is in a `Server` folder below `base`, or is a
+/// directory that holds one, like a directory that was moved into the project.
+fn leads_to_server_folder(vfs: &Vfs, base: &Path, path: &Path) -> bool {
+    fn holds_server_folder(vfs: &Vfs, path: &Path) -> bool {
+        if !vfs.metadata(path).is_ok_and(|meta| meta.is_dir()) {
+            return false;
+        }
+
+        vfs.read_dir(path).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let is_server = entry.path().file_name().is_some_and(is_server_folder_name);
+                (is_server && vfs.metadata(entry.path()).is_ok_and(|meta| meta.is_dir()))
+                    || holds_server_folder(vfs, entry.path())
+            })
+        })
+    }
+
+    path.strip_prefix(base)
+        .is_ok_and(|below| below.iter().any(is_server_folder_name))
+        || holds_server_folder(vfs, path)
+}
+
 impl JobThreadContext {
     /// Computes and applies patches to the DOM for a given file path.
     ///
@@ -198,7 +222,7 @@ impl JobThreadContext {
         // receive events for descendants of a large tree being
         // created all at once.
         let mut current_path = path.as_path();
-        let affected_ids = loop {
+        let mut affected_ids = loop {
             let ids = tree.get_ids_at_path(current_path);
 
             log::trace!("Path {} affects IDs {:?}", current_path.display(), ids);
@@ -214,6 +238,8 @@ impl JobThreadContext {
             }
         };
 
+        affected_ids.extend(self.server_ids_above(&tree, current_path, &path, &affected_ids));
+
         for id in affected_ids {
             if let Some(patch) = compute_and_apply_changes(&mut tree, &self.vfs, id) {
                 if !patch.is_empty() {
@@ -223,6 +249,44 @@ impl JobThreadContext {
         }
 
         applied_patches
+    }
+
+    /// Finds the instances that a new `Server` folder has to be added to when a
+    /// project splits a directory with `$realm`.
+    ///
+    /// The server's part of the tree has no instance for a directory without a
+    /// `Server` folder, so the nearest ancestor of a path in it can be further
+    /// up than the one in the shared part.
+    fn server_ids_above(
+        &self,
+        tree: &RojoTree,
+        found_path: &Path,
+        path: &Path,
+        found_ids: &[Ref],
+    ) -> Vec<Ref> {
+        let in_realm = |ids: &[Ref], realm: Realm| -> Vec<Ref> {
+            ids.iter()
+                .copied()
+                .filter(|&id| {
+                    tree.get_metadata(id)
+                        .is_some_and(|metadata| metadata.realm() == Some(realm))
+                })
+                .collect()
+        };
+
+        if in_realm(found_ids, Realm::Shared).is_empty()
+            || !in_realm(found_ids, Realm::Server).is_empty()
+            || !leads_to_server_folder(&self.vfs, found_path, path)
+        {
+            return Vec::new();
+        }
+
+        found_path
+            .ancestors()
+            .skip(1)
+            .map(|ancestor| in_realm(tree.get_ids_at_path(ancestor), Realm::Server))
+            .find(|ids| !ids.is_empty())
+            .unwrap_or_default()
     }
 
     fn handle_vfs_events(&self, events: Vec<VfsEvent>) {
@@ -276,15 +340,20 @@ impl JobThreadContext {
         // of the tree. Calculate and apply all of these changes.
         let applied_patches = match event {
             VfsEvent::Create(path) | VfsEvent::Write(path) => {
-                self.apply_patches(self.vfs.canonicalize(&path).unwrap())
+                // By now, the path or the directories it was in can be gone
+                // again.
+                canonicalize_event_path(&self.vfs, &path)
+                    .map(|path| self.apply_patches(path))
+                    .unwrap_or_default()
             }
             VfsEvent::Remove(path) => {
                 // MemoFS does not track parent removals yet, so we can canonicalize
                 // the parent path safely and then append the removed path's file name.
                 let parent = path.parent().unwrap();
                 let file_name = path.file_name().unwrap();
-                let parent_normalized = self.vfs.canonicalize(parent).unwrap();
-                self.apply_patches(parent_normalized.join(file_name))
+                canonicalize_event_path(&self.vfs, parent)
+                    .map(|parent| self.apply_patches(parent.join(file_name)))
+                    .unwrap_or_default()
             }
             _ => {
                 log::warn!("Unhandled VFS event: {:?}", event);

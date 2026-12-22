@@ -10,7 +10,7 @@ use tempfile::tempdir;
 
 use crate::rojo_test::{
     internable::InternAndRedact,
-    serve_util::{deserialize_msgpack, run_serve_test, serialize_to_xml_model},
+    serve_util::{deserialize_msgpack, run_serve_test, serialize_to_xml_model, TestServeSession},
 };
 
 use librojo::web_api::{InstanceUpdate, SerializeResponse, SocketPacketType, WriteRequest};
@@ -893,5 +893,109 @@ fn write_does_not_reach_init_scripts() {
         session
             .get_api_rojo()
             .expect("the server should keep running");
+    });
+}
+
+/// Lists the paths of everything in the tree that isn't a folder, sorted.
+fn paths_in_tree(session: &TestServeSession, root_id: Ref) -> Vec<String> {
+    let response = session.get_api_read(root_id).unwrap();
+
+    let mut paths: Vec<String> = response
+        .instances
+        .values()
+        .filter(|instance| instance.class_name == "ModuleScript")
+        .map(|instance| {
+            let mut path = instance.name.to_string();
+            let mut current = instance;
+            while let Some(parent) = response.instances.get(&current.parent) {
+                if parent.id == root_id {
+                    break;
+                }
+                path = format!("{}/{path}", parent.name);
+                current = parent;
+            }
+            path
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Several file system events can come from one change, so this waits until the
+/// tree is what it should become rather than for a number of messages.
+fn wait_for_paths(session: &TestServeSession, root_id: Ref, expected: &[&str]) {
+    let mut paths = Vec::new();
+    for _ in 0..100 {
+        paths = paths_in_tree(session, root_id);
+        if paths == expected {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(paths, expected);
+}
+
+#[test]
+fn realm() {
+    run_serve_test("realm", |session, _redactions| {
+        let root_id = session.get_api_rojo().unwrap().root_instance_id;
+        let src = session.path().join("src");
+
+        let client = "ReplicatedStorage/Modules/Both/Client/ClientModule";
+        let shared = "ReplicatedStorage/Modules/Both/Shared/SharedModule";
+        let other = "ReplicatedStorage/Modules/SharedOnly/OtherModule";
+        let server = "ServerScriptService/Modules/Both/Server/ServerModule";
+        wait_for_paths(&session, root_id, &[client, shared, other, server]);
+
+        // The server's part has no SharedOnly folder yet.
+        let new_folder = src.join("SharedOnly/Deep/Server");
+        fs::create_dir_all(&new_folder).unwrap();
+        fs::write(new_folder.join("New.luau"), "return 1").unwrap();
+        let new = "ServerScriptService/Modules/SharedOnly/Deep/Server/New";
+        wait_for_paths(&session, root_id, &[client, shared, other, server, new]);
+
+        // Neither side takes a file of the other when a folder that they both
+        // have changes.
+        fs::write(src.join("Both/Beside.luau"), "return 2").unwrap();
+        fs::write(src.join("Both/Server/Beside.luau"), "return 3").unwrap();
+        let beside = "ReplicatedStorage/Modules/Both/Beside";
+        let server_beside = "ServerScriptService/Modules/Both/Server/Beside";
+        wait_for_paths(
+            &session,
+            root_id,
+            &[beside, client, shared, other, server_beside, server, new],
+        );
+
+        // A directory that is moved in as a whole is one event.
+        let staging = tempdir().unwrap();
+        let feature = staging.path().join("Moved");
+        fs::create_dir_all(feature.join("Server")).unwrap();
+        fs::write(feature.join("Server/MovedServer.luau"), "return 4").unwrap();
+        fs::write(feature.join("MovedShared.luau"), "return 5").unwrap();
+        fs::rename(&feature, src.join("SharedOnly/Moved")).unwrap();
+        let moved_shared = "ReplicatedStorage/Modules/SharedOnly/Moved/MovedShared";
+        let moved_server = "ServerScriptService/Modules/SharedOnly/Moved/Server/MovedServer";
+        wait_for_paths(
+            &session,
+            root_id,
+            &[
+                beside,
+                client,
+                shared,
+                moved_shared,
+                other,
+                server_beside,
+                server,
+                new,
+                moved_server,
+            ],
+        );
+
+        fs::remove_dir_all(src.join("SharedOnly")).unwrap();
+        wait_for_paths(
+            &session,
+            root_id,
+            &[beside, client, shared, server_beside, server],
+        );
     });
 }

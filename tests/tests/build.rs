@@ -52,6 +52,7 @@ gen_build_tests! {
     rbxm_in_folder,
     rbxmx_in_folder,
     rbxmx_ref,
+    realm,
     script_meta_disabled,
     server_in_folder,
     server_init,
