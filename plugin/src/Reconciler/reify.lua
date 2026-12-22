@@ -7,6 +7,9 @@ local PatchSet = require(script.Parent.Parent.PatchSet)
 local setProperty = require(script.Parent.setProperty)
 local decodeValue = require(script.Parent.decodeValue)
 
+-- What the server sends for a reference to nothing.
+local NULL_REF = string.rep("0", 32)
+
 --[[
 	Add the given ID and all of its descendants in virtualInstances to the given
 	PatchSet, marked for addition.
@@ -135,7 +138,7 @@ function applyDeferredRefs(instanceMap, deferredRefs, unappliedPatch)
 
 		local targetInstance = instanceMap.fromIds[refId]
 
-		if targetInstance == nil then
+		if targetInstance == nil and refId ~= NULL_REF then
 			markFailed(entry.id, entry.propertyName, entry.virtualValue)
 			continue
 		end

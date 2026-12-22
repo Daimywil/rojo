@@ -97,15 +97,18 @@ end
 	What the plugin says about itself when it starts syncing, as the query of
 	the URL it connects to: the place it has open and which Studio it is. The
 	server passes that on to programs that follow what it does, so that they
-	know which Studio is connected. Servers from before this ignore it.
+	know which Studio is connected. It also names the session that the message
+	cursor is from, because a server that was restarted counts from the start.
+	Servers from before this ignore it.
 ]]
-local function clientQuery(): string
+local function clientQuery(sessionId: string): string
 	return string.format(
-		"placeId=%d&gameId=%d&studioSessionId=%s&pluginVersion=%s",
+		"placeId=%d&gameId=%d&studioSessionId=%s&pluginVersion=%s&sessionId=%s",
 		game.PlaceId,
 		game.GameId,
 		HttpService:UrlEncode(studioSessionId()),
-		HttpService:UrlEncode(Version.display(Config.version))
+		HttpService:UrlEncode(Version.display(Config.version)),
+		sessionId
 	)
 end
 
@@ -240,7 +243,7 @@ function ApiContext:write(patch)
 end
 
 function ApiContext:connectWebSocket(packetHandlers)
-	local url = ("%s/api/socket/%s?%s"):format(self.__baseUrl, self.__messageCursor, clientQuery())
+	local url = ("%s/api/socket/%s?%s"):format(self.__baseUrl, self.__messageCursor, clientQuery(self.__sessionId))
 	-- Convert HTTP/HTTPS URL to WS/WSS
 	url = url:gsub("^http://", "ws://"):gsub("^https://", "wss://")
 
@@ -272,10 +275,10 @@ function ApiContext:connectWebSocket(packetHandlers)
 			if handler then
 				local ok, err = pcall(handler, data.body)
 				if not ok then
-					Log.error("Error in WebSocket packet handler for type '%s': %s", data.packetType, err)
+					Log.error("Error in WebSocket packet handler for type '{}': {}", data.packetType, err)
 				end
 			else
-				Log.warn("No handler for WebSocket packet type '%s'", data.packetType)
+				Log.warn("No handler for WebSocket packet type '{}'", data.packetType)
 			end
 		end)
 
@@ -471,7 +474,7 @@ end
 	connection is closed on purpose and rejects if it fails.
 ]]
 function ApiContext:connectAssetsWebSocket(cursor: number, onPacket: (any) -> ())
-	local url = ("%s/api/assets/socket/%s"):format(self.__baseUrl, cursor)
+	local url = ("%s/api/assets/socket/%s?sessionId=%s"):format(self.__baseUrl, cursor, self.__sessionId)
 	url = url:gsub("^http://", "ws://"):gsub("^https://", "wss://")
 
 	return Promise.new(function(resolve, reject)

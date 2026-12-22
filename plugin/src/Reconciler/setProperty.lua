@@ -2,10 +2,24 @@
 	Attempts to set a property on the given instance.
 ]]
 
+local ScriptEditorService = game:GetService("ScriptEditorService")
+
 local Packages = script.Parent.Parent.Parent.Packages
 local Log = require(Packages.Log)
 local RbxDom = require(Packages.RbxDom)
 local Error = require(script.Parent.Error)
+local createSourceWriter = require(script.Parent.Parent.createSourceWriter)
+
+local writeSource = createSourceWriter({
+	write = function(instance, source)
+		ScriptEditorService:UpdateSourceAsync(instance, function()
+			return source
+		end)
+	end,
+	writeDirectly = function(instance, source)
+		(instance :: any).Source = source
+	end,
+})
 
 local function setProperty(instance, propertyName, value)
 	local descriptor = RbxDom.findCanonicalPropertyDescriptor(instance.ClassName, propertyName)
@@ -26,6 +40,13 @@ local function setProperty(instance, propertyName, value)
 				className = instance.ClassName,
 				propertyName = propertyName,
 			})
+	end
+
+	-- RbxDom doesn't notice when Studio fails to write a source.
+	if propertyName == "Source" and typeof(value) == "string" and instance:IsA("LuaSourceContainer") then
+		writeSource(instance, value)
+
+		return true
 	end
 
 	local writeSuccess, err = descriptor:write(instance, value)

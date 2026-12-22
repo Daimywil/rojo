@@ -19,6 +19,7 @@ local PatchSet = require(script.Parent.PatchSet)
 local Reconciler = require(script.Parent.Reconciler)
 local strict = require(script.Parent.strict)
 local Settings = require(script.Parent.Settings)
+local createSerialQueue = require(script.Parent.createSerialQueue)
 local orderSwaps = require(script.Parent.orderSwaps)
 
 local Status = strict("Session.Status", {
@@ -115,6 +116,11 @@ function ServeSession.new(options)
 		__postcommitCallbacks = {},
 		__updateLoadingText = function() end,
 	}
+
+	-- Applying a change can yield, and the ones after it have to wait for that.
+	self.__packetQueue = createSerialQueue(function(messagesPacket)
+		self:__handleMessages(messagesPacket)
+	end)
 
 	setmetatable(self, ServeSession)
 
@@ -218,6 +224,7 @@ function ServeSession:start()
 	self.__apiContext
 		:connect()
 		:andThen(function(serverInfo)
+			self.__rootInstanceId = serverInfo.rootInstanceId
 			self:setLoadingText("Loading initial data from server...")
 			return self:__initialSync(serverInfo)
 				:andThen(function()
@@ -230,16 +237,7 @@ function ServeSession:start()
 
 					return self.__apiContext:connectWebSocket({
 						["messages"] = function(messagesPacket)
-							if self.__status == Status.Disconnected then
-								return
-							end
-
-							Log.debug("Received {} messages from Rojo server", #messagesPacket.messages)
-
-							for _, message in messagesPacket.messages do
-								self:__applyPatch(message)
-							end
-							self.__apiContext:setMessageCursor(messagesPacket.messageCursor)
+							self.__packetQueue.push(messagesPacket)
 						end,
 					})
 				end)
@@ -253,6 +251,73 @@ end
 
 function ServeSession:stop()
 	self:__stopInternal()
+end
+
+--[[
+	Applies the changes that the server sent. One that can't be applied doesn't
+	keep the ones after it from being applied, and is looked for afterwards.
+]]
+function ServeSession:__handleMessages(messagesPacket)
+	Log.debug("Received {} messages from Rojo server", #messagesPacket.messages)
+
+	local didFail = false
+	for _, message in messagesPacket.messages do
+		if self.__status == Status.Disconnected then
+			return
+		end
+
+		local success, err = pcall(self.__applyPatch, self, message)
+		if not success then
+			Log.warn("Could not apply a change from the Rojo server: {}", err)
+			didFail = true
+		end
+	end
+	self.__apiContext:setMessageCursor(messagesPacket.messageCursor)
+
+	if didFail and self.__status ~= Status.Disconnected then
+		self:__catchUp()
+	end
+end
+
+--[[
+	Compares everything with the server and applies what's different, after a
+	change that couldn't be applied. That's what connecting again would do, except
+	that instances Rojo doesn't know stay, since nobody was asked about them.
+]]
+function ServeSession:__catchUp()
+	local success, err = self.__apiContext
+		:read({ self.__rootInstanceId })
+		:andThen(function(response)
+			local instances = response.instances
+
+			-- Instances that the server removed can't be compared.
+			local outdated = PatchSet.newEmpty()
+			for id in self.__instanceMap.fromIds do
+				if instances[id] == nil then
+					table.insert(outdated.removed, id)
+				end
+			end
+			if not PatchSet.isEmpty(outdated) then
+				self:__applyPatch(outdated)
+			end
+
+			self.__reconciler:hydrate(instances, self.__rootInstanceId, game)
+			local diffSuccess, patch = self.__reconciler:diff(instances, self.__rootInstanceId, game)
+			if not diffSuccess then
+				return Promise.reject(patch)
+			end
+
+			table.clear(patch.removed)
+			if not PatchSet.isEmpty(patch) then
+				self:__applyPatch(patch)
+			end
+			return nil
+		end)
+		:await()
+
+	if not success and self.__status ~= Status.Disconnected then
+		Log.warn("Could not compare everything with the Rojo server: {}", err)
+	end
 end
 
 function ServeSession:__applyGameAndPlaceId(serverInfo)
@@ -430,6 +495,36 @@ function ServeSession:__replaceInstances(idList)
 	end
 end
 
+--[[
+	Replaces the instances whose changes did not apply, and updates the unapplied
+	patch to what is left of it.
+]]
+function ServeSession:__applyFallback(unappliedPatch)
+	-- Some changes did not apply, let's try replacing them instead
+	local addedIdList = PatchSet.addedIdList(unappliedPatch)
+	local updatedIdList = PatchSet.updatedIdList(unappliedPatch)
+
+	Log.debug("ServeSession:__replaceInstances(unappliedPatch.added)")
+	Timer.start("ServeSession:__replaceInstances(unappliedPatch.added)")
+	local addSuccess, unappliedAddedRefs = self:__replaceInstances(addedIdList)
+	Timer.stop()
+
+	Log.debug("ServeSession:__replaceInstances(unappliedPatch.updated)")
+	Timer.start("ServeSession:__replaceInstances(unappliedPatch.updated)")
+	local updateSuccess, unappliedUpdateRefs = self:__replaceInstances(updatedIdList)
+	Timer.stop()
+
+	-- Update the unapplied patch to reflect which Instances were replaced successfully
+	if addSuccess then
+		table.clear(unappliedPatch.added)
+		PatchSet.assign(unappliedPatch, unappliedAddedRefs)
+	end
+	if updateSuccess then
+		table.clear(unappliedPatch.updated)
+		PatchSet.assign(unappliedPatch, unappliedUpdateRefs)
+	end
+end
+
 function ServeSession:__applyPatch(patch)
 	local patchTimestamp = DateTime.now():FormatLocalTime("LTS", "en-us")
 	local historyRecording = ChangeHistoryService:TryBeginRecording("Rojo: Patch " .. patchTimestamp)
@@ -460,28 +555,12 @@ function ServeSession:__applyPatch(patch)
 	end
 
 	if Settings:get("enableSyncFallback") and not PatchSet.isEmpty(unappliedPatch) then
-		-- Some changes did not apply, let's try replacing them instead
-		local addedIdList = PatchSet.addedIdList(unappliedPatch)
-		local updatedIdList = PatchSet.updatedIdList(unappliedPatch)
-
-		Log.debug("ServeSession:__replaceInstances(unappliedPatch.added)")
-		Timer.start("ServeSession:__replaceInstances(unappliedPatch.added)")
-		local addSuccess, unappliedAddedRefs = self:__replaceInstances(addedIdList)
-		Timer.stop()
-
-		Log.debug("ServeSession:__replaceInstances(unappliedPatch.updated)")
-		Timer.start("ServeSession:__replaceInstances(unappliedPatch.updated)")
-		local updateSuccess, unappliedUpdateRefs = self:__replaceInstances(updatedIdList)
-		Timer.stop()
-
-		-- Update the unapplied patch to reflect which Instances were replaced successfully
-		if addSuccess then
-			table.clear(unappliedPatch.added)
-			PatchSet.assign(unappliedPatch, unappliedAddedRefs)
-		end
-		if updateSuccess then
-			table.clear(unappliedPatch.updated)
-			PatchSet.assign(unappliedPatch, unappliedUpdateRefs)
+		local fallbackSuccess, fallbackError = pcall(self.__applyFallback, self, unappliedPatch)
+		if not fallbackSuccess then
+			if historyRecording then
+				ChangeHistoryService:FinishRecording(historyRecording, Enum.FinishRecordingOperation.Commit)
+			end
+			error(fallbackError)
 		end
 	end
 
@@ -645,6 +724,7 @@ function ServeSession:__stopInternal(err)
 		self.__assetSync = nil
 	end
 
+	self.__packetQueue.stop()
 	self.__apiContext:disconnect()
 	self.__instanceMap:stop()
 	self.__changeBatcher:stop()
