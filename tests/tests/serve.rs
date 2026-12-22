@@ -939,6 +939,33 @@ fn wait_for_paths(session: &TestServeSession, root_id: Ref, expected: &[&str]) {
     assert_eq!(paths, expected);
 }
 
+/// Waits until the module with this name has this source.
+fn wait_for_source(session: &TestServeSession, root_id: Ref, name: &str, source: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let response = session.get_api_read(root_id).unwrap();
+        let current = response
+            .instances
+            .values()
+            .find(|instance| instance.name == name && instance.class_name == "ModuleScript")
+            .and_then(
+                |instance| match instance.properties.get(&ustr("Source"))?.as_ref() {
+                    Variant::String(source) => Some(source.clone()),
+                    _ => None,
+                },
+            );
+
+        if current.as_deref() == Some(source) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{name} has {current:?} instead of {source:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn realm() {
     run_serve_test("realm", |session, _redactions| {
@@ -1065,5 +1092,206 @@ fn burst_of_changes() {
             assert!(Instant::now() < deadline, "Outdated: {outdated:?}");
             thread::sleep(Duration::from_millis(50));
         }
+    });
+}
+
+/// Whether a directory is split decides which side a module inside of it is on,
+/// so modules have to move when that changes.
+#[test]
+fn realm_of_modules_changes() {
+    run_serve_test("realm", |session, _redactions| {
+        let root_id = session.get_api_rojo().unwrap().root_instance_id;
+        let src = session.path().join("src");
+        let wait_for = |shared: &[&str], server: &[&str]| {
+            let shared = shared
+                .iter()
+                .map(|path| format!("ReplicatedStorage/Modules/{path}"));
+            let server = server
+                .iter()
+                .map(|path| format!("ServerScriptService/Modules/{path}"));
+            let mut expected: Vec<String> = shared.chain(server).collect();
+            expected.sort();
+            let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+            wait_for_paths(&session, root_id, &expected);
+        };
+
+        let client = "Both/Client/ClientModule";
+        let shared = "Both/Shared/SharedModule";
+        let server = "Both/Server/ServerModule";
+        let other = "SharedOnly/OtherModule";
+        wait_for(&[client, shared, other], &[server]);
+
+        // A module that holds a Server folder is the server's as a whole.
+        let init = src.join("Both/init.luau");
+        fs::write(&init, "return 1").unwrap();
+        wait_for(&[other], &["Both", client, shared, server]);
+
+        // It's a folder again, which is split.
+        fs::remove_file(&init).unwrap();
+        wait_for(&[client, shared, other], &[server]);
+
+        // Without its Server folder, the module is shared.
+        fs::write(&init, "return 1").unwrap();
+        wait_for(&[other], &["Both", client, shared, server]);
+        fs::remove_dir_all(src.join("Both/Server")).unwrap();
+        wait_for(&["Both", client, shared, other], &[]);
+
+        // A Server folder anywhere inside of it takes it to the server again.
+        let new_server = src.join("Both/Shared/Server");
+        fs::create_dir(&new_server).unwrap();
+        fs::write(new_server.join("New.luau"), "return 1").unwrap();
+        wait_for(
+            &[other],
+            &["Both", client, shared, "Both/Shared/Server/New"],
+        );
+
+        // So does losing the directory that holds it.
+        fs::remove_dir_all(src.join("Both/Shared")).unwrap();
+        wait_for(&["Both", client, other], &[]);
+    });
+}
+
+/// Reading a file fails while another program has it open for itself, like
+/// antivirus software or a backup. The file doesn't change again when that
+/// program is done, so nothing else says that it can be read.
+#[cfg(windows)]
+#[test]
+fn file_that_is_in_use() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    run_serve_test("realm", |session, _redactions| {
+        let root_id = session.get_api_rojo().unwrap().root_instance_id;
+        let shared = session.path().join("src/Both/Shared");
+        let open_exclusively = |path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap()
+        };
+
+        let changed = shared.join("SharedModule.luau");
+        fs::write(&changed, "return 'changed'").unwrap();
+        let handle = open_exclusively(&changed);
+        thread::sleep(Duration::from_millis(500));
+        drop(handle);
+        wait_for_source(&session, root_id, "SharedModule", "return 'changed'");
+
+        // New files are read together with the directory they're in, where one
+        // that is in use must not keep the other away for good.
+        let added = shared.join("Added.luau");
+        fs::write(shared.join("Beside.luau"), "return 'beside'").unwrap();
+        fs::write(&added, "return 'added'").unwrap();
+        let handle = open_exclusively(&added);
+        thread::sleep(Duration::from_millis(500));
+        drop(handle);
+        wait_for_source(&session, root_id, "Beside", "return 'beside'");
+        wait_for_source(&session, root_id, "Added", "return 'added'");
+    });
+}
+
+/// Files that are gone before they're read, like the temporary files of other
+/// programs, must not keep the files beside them from being added.
+#[test]
+fn files_that_vanish() {
+    run_serve_test("realm", |session, _redactions| {
+        let root_id = session.get_api_rojo().unwrap().root_instance_id;
+        let src = session.path().join("src");
+
+        // Makes listing and reading the directory take a while.
+        for index in 0..60 {
+            fs::write(src.join(format!("Old{index}.luau")), "return 1").unwrap();
+        }
+
+        for round in 0..10 {
+            let name = format!("New{round}");
+            fs::write(src.join(format!("{name}.luau")), "return 'new'").unwrap();
+
+            let start = Instant::now();
+            for index in 0.. {
+                let temporary = src.join(format!("Temporary{index}.luau"));
+                fs::write(&temporary, "return 1").unwrap();
+                fs::remove_file(&temporary).unwrap();
+                if start.elapsed() > Duration::from_millis(100) {
+                    break;
+                }
+            }
+
+            wait_for_source(&session, root_id, &name, "return 'new'");
+        }
+    });
+}
+
+/// Some programs replace a file by deleting it first. The project file is what
+/// the root of the tree comes from, which can't be deleted with it.
+#[test]
+fn project_file_that_is_briefly_gone() {
+    run_serve_test("realm", |session, _redactions| {
+        let root_id = session.get_api_rojo().unwrap().root_instance_id;
+        let project = session.path().join("default.project.json");
+        let contents = fs::read_to_string(&project).unwrap();
+
+        fs::remove_file(&project).unwrap();
+        thread::sleep(Duration::from_millis(1500));
+
+        // Changes that are made without it still arrive.
+        let module = session.path().join("src/Both/Shared/SharedModule.luau");
+        fs::write(&module, "return 'without project'").unwrap();
+        wait_for_source(
+            &session,
+            root_id,
+            "SharedModule",
+            "return 'without project'",
+        );
+
+        fs::write(&project, contents.replace("\"Modules\"", "\"Renamed\"")).unwrap();
+        wait_for_paths(
+            &session,
+            root_id,
+            &[
+                "ReplicatedStorage/Renamed/Both/Client/ClientModule",
+                "ReplicatedStorage/Renamed/Both/Shared/SharedModule",
+                "ReplicatedStorage/Renamed/SharedOnly/OtherModule",
+                "ServerScriptService/Renamed/Both/Server/ServerModule",
+            ],
+        );
+
+        // It's watched like before.
+        fs::write(&project, &contents).unwrap();
+        wait_for_paths(
+            &session,
+            root_id,
+            &[
+                "ReplicatedStorage/Modules/Both/Client/ClientModule",
+                "ReplicatedStorage/Modules/Both/Shared/SharedModule",
+                "ReplicatedStorage/Modules/SharedOnly/OtherModule",
+                "ServerScriptService/Modules/Both/Server/ServerModule",
+            ],
+        );
+    });
+}
+
+/// A client that subscribes late gets messages about instances that are gone by
+/// then.
+#[test]
+fn added_and_removed_before_subscribing() {
+    run_serve_test("realm", |session, _redactions| {
+        let root_id = session.get_api_rojo().unwrap().root_instance_id;
+        let paths = [
+            "ReplicatedStorage/Modules/Both/Client/ClientModule",
+            "ReplicatedStorage/Modules/Both/Shared/SharedModule",
+            "ReplicatedStorage/Modules/SharedOnly/OtherModule",
+            "ServerScriptService/Modules/Both/Server/ServerModule",
+        ];
+        let extra = session.path().join("src/Both/Client/A.luau");
+        fs::write(&extra, "return 1").unwrap();
+        wait_for_source(&session, root_id, "A", "return 1");
+        fs::remove_file(&extra).unwrap();
+        wait_for_paths(&session, root_id, &paths);
+
+        session
+            .get_api_socket_packet(SocketPacketType::Messages, 0)
+            .unwrap();
+        wait_for_paths(&session, root_id, &paths);
     });
 }

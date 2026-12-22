@@ -42,7 +42,11 @@ impl<'a> SubscribeMessage<'a> {
 
         let mut added = HashMap::new();
         for id in patch.added {
-            let instance = tree.get_instance(id).unwrap();
+            // Clients can get a patch well after it was applied, and the
+            // instance can be gone by then. A later patch removed it.
+            let Some(instance) = tree.get_instance(id) else {
+                continue;
+            };
             added.insert(id, Instance::from_rojo_instance(instance));
 
             for instance in tree.descendants(id) {

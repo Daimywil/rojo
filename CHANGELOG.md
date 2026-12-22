@@ -56,6 +56,12 @@ Making a new release? Simply add the new header with the version and date undern
 * Projects load several times faster, which matters most for `rojo serve` and `rojo sourcemap` on Windows. Files are read in parallel and only once, also when a project uses the same directory twice, and the listing of a directory now answers which of the files Rojo looks for exist, like `init.luau` and `.meta.json`, instead of trying to open each of them.
 * Files that change together, like in a git checkout or after compiling, are synced as one batch. A directory that many of them are in is only read again once.
 * Fixed connecting taking 10 seconds or more in places with many assets when nothing had changed. Asset sync goes easy on Studio to keep it responsive, but it mistook ordinary frames for slow ones and ended up checking one group of assets per frame.
+* Fixed file changes sometimes not reaching Studio until something else changed, when they were made at the moment the server had just sent earlier ones. The same could happen to changed assets, `rojo sourcemap --watch` and `rojo build --watch`.
+* Files that can't be read right away, because antivirus software, a backup or another program has them open, are tried again until they can. Their changes used to be lost until the file changed again. A problem is reported once it lasts for most of a second.
+* Fixed new files going missing when a file beside them, like the temporary file of another program, was deleted while the directory was read.
+* Fixed modules staying on the wrong side of a directory split with `$realm`, or disappearing, when a `Server` folder in them came or went, or when a directory that holds one became a module or stopped being one.
+* Fixed `rojo serve` crashing when the project file is deleted. The last version is served until the file is back.
+* Fixed `rojo serve` crashing when something was added and removed again before a plugin that was still connecting heard about it.
 
 [#1333]: https://github.com/rojo-rbx/rojo/pull/1333
 

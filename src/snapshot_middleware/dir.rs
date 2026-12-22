@@ -55,12 +55,18 @@ pub fn snapshot_dir_no_meta(
     let child_results: Vec<_> = entries
         .par_iter()
         .filter(|entry| passes_filter_rules(entry))
-        .map(|entry| snapshot_from_vfs(context, vfs, entry.path()))
+        .map(|entry| (entry, snapshot_from_vfs(context, vfs, entry.path())))
         .collect();
 
     let mut snapshot_children = Vec::with_capacity(child_results.len());
-    for child_snapshot in child_results {
-        snapshot_children.extend(child_snapshot?);
+    for (entry, child_snapshot) in child_results {
+        match child_snapshot {
+            Ok(child_snapshot) => snapshot_children.extend(child_snapshot),
+            // It was deleted after the directory was listed, like the temporary
+            // files of other programs. That's no reason to leave out the rest.
+            Err(_) if !vfs.exists(entry.path()).unwrap_or(true) => {}
+            Err(err) => return Err(err),
+        }
     }
 
     let normalized_path = vfs.canonicalize(path)?;

@@ -4,10 +4,11 @@ use memofs::{IoResultExt, Vfs, VfsEvent};
 use rbx_dom_weak::types::{Ref, Variant};
 use std::path::{Path, PathBuf};
 use std::{
-    collections::HashSet,
-    fs,
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    fs, io,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -15,8 +16,8 @@ use crate::{
     message_queue::MessageQueue,
     serve_events,
     snapshot::{
-        apply_patch_set, compute_patch_set, is_server_folder_name, AppliedPatchSet,
-        InstigatingSource, PatchSet, Realm, RojoTree,
+        apply_patch_set, compute_patch_set, is_path_ignored, is_server_folder_name,
+        AppliedPatchSet, InstanceWithMeta, InstigatingSource, PatchSet, Realm, RojoTree,
     },
     snapshot_middleware::{snapshot_from_vfs, snapshot_project_node},
 };
@@ -27,6 +28,18 @@ const ASSET_RESCAN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How often what asset sync remembers is saved, if it changed.
 const ASSET_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long to wait before trying again to read something that couldn't be read.
+/// Every next try waits twice as long, up to the maximum.
+const FIRST_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// How many times something is tried again, which takes more than a minute.
+const MAX_RETRIES: u32 = 20;
+
+/// How many times something is tried again before it is reported as an error,
+/// which takes less than a second. Most problems with reading are over by then.
+const RETRIES_BEFORE_REPORT: u32 = 3;
 
 /// Processes file change events, updates the DOM, and sends those updates
 /// through a channel for other stuff to consume.
@@ -74,11 +87,12 @@ impl ChangeProcessor {
         let asset_rescan_ticker = crossbeam_channel::tick(ASSET_RESCAN_INTERVAL);
         let asset_flush_ticker = crossbeam_channel::tick(ASSET_FLUSH_INTERVAL);
 
-        let task = JobThreadContext {
+        let mut task = JobThreadContext {
             tree,
             vfs,
             message_queue,
             asset_store,
+            retries: HashMap::new(),
         };
 
         let job_thread = jod_thread::Builder::new()
@@ -87,7 +101,14 @@ impl ChangeProcessor {
                 log::trace!("ChangeProcessor thread started");
 
                 loop {
+                    let retry_timer = task
+                        .next_retry()
+                        .map_or_else(crossbeam_channel::never, crossbeam_channel::at);
+
                     select! {
+                        recv(retry_timer) -> _ => {
+                            task.handle_retries();
+                        },
                         recv(vfs_receiver) -> event => {
                             // Bursts of changes, like a git checkout, are handled
                             // together so asset files can be read in parallel.
@@ -146,6 +167,9 @@ struct JobThreadContext {
     /// Handles changes inside of asset directories, which aren't part of the
     /// DOM.
     asset_store: Arc<AssetStore>,
+
+    /// The paths that couldn't be handled yet.
+    retries: HashMap<PathBuf, Retry>,
 }
 
 /// Canonicalizes a path from a filesystem event even if it no longer exists,
@@ -184,64 +208,192 @@ fn is_script_file(path: &Path) -> bool {
     )
 }
 
-/// Whether a changed path is in a `Server` folder below `base`, or is a
-/// directory that holds one, like a directory that was moved into the project.
-fn leads_to_server_folder(vfs: &Vfs, base: &Path, path: &Path) -> bool {
-    fn holds_server_folder(vfs: &Vfs, path: &Path) -> bool {
-        if !vfs.metadata(path).is_ok_and(|meta| meta.is_dir()) {
-            return false;
-        }
-
-        vfs.read_dir(path).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                let is_server = entry.path().file_name().is_some_and(is_server_folder_name);
-                (is_server && vfs.metadata(entry.path()).is_ok_and(|meta| meta.is_dir()))
-                    || holds_server_folder(vfs, entry.path())
+/// Finds the instances to snapshot again when a change at `path` moves
+/// something from one side of a directory that is split with `$realm` to the
+/// other.
+///
+/// That happens when a `Server` folder comes or goes, and when a directory
+/// that holds one becomes a module or stops being one. Neither side can handle
+/// it by itself, because the instances that are there now don't say what the
+/// other side should get. The nearest folder that both sides have does.
+fn ids_to_split_again(tree: &RojoTree, vfs: &Vfs, path: &Path) -> Vec<Ref> {
+    for ancestor in path.ancestors().skip(1) {
+        let ids = tree.get_ids_at_path(ancestor);
+        let in_realm = |realm: Realm| {
+            ids.iter().any(|&id| {
+                is_split_folder(tree, id)
+                    && tree.get_metadata(id).and_then(|meta| meta.realm()) == Some(realm)
             })
-        })
+        };
+
+        if in_realm(Realm::Shared) && in_realm(Realm::Server) {
+            if !changes_split(tree, vfs, ancestor, path) {
+                return Vec::new();
+            }
+
+            return ids
+                .iter()
+                .copied()
+                .filter(|&id| is_split_folder(tree, id))
+                .collect();
+        }
     }
 
-    path.strip_prefix(base)
-        .is_ok_and(|below| below.iter().any(is_server_folder_name))
-        || holds_server_folder(vfs, path)
+    Vec::new()
 }
 
-/// Finds the instances that a new `Server` folder has to be added to when a
-/// project splits a directory with `$realm`.
-///
-/// The server's part of the tree has no instance for a directory without a
-/// `Server` folder, so the nearest ancestor of a path in it can be further
-/// up than the one in the shared part.
-fn server_ids_above(
-    tree: &RojoTree,
-    vfs: &Vfs,
-    found_path: &Path,
-    path: &Path,
-    found_ids: &[Ref],
-) -> Vec<Ref> {
-    let in_realm = |ids: &[Ref], realm: Realm| -> Vec<Ref> {
-        ids.iter()
-            .copied()
-            .filter(|&id| {
-                tree.get_metadata(id)
-                    .is_some_and(|metadata| metadata.realm() == Some(realm))
-            })
-            .collect()
+/// Whether an instance holds one side of a directory of which the other side
+/// has the rest. An instance inside of it that isn't a folder is on one side as
+/// a whole. The project node with `$realm` itself stays whatever it is.
+fn is_split_folder(tree: &RojoTree, id: Ref) -> bool {
+    tree.get_instance(id).is_some_and(|instance| {
+        instance.metadata().realm().is_some()
+            && (instance.class_name() == "Folder"
+                || matches!(
+                    instance.metadata().instigating_source,
+                    Some(InstigatingSource::ProjectNode { .. })
+                ))
+    })
+}
+
+/// Whether a change at `path` can change what's on which side, for a path in
+/// the split directory `base`.
+fn changes_split(tree: &RojoTree, vfs: &Vfs, base: &Path, path: &Path) -> bool {
+    let is_dir = |path: &Path| vfs.metadata(path).is_ok_and(|meta| meta.is_dir());
+    let is_server_in_tree = |path: &Path| {
+        tree.get_ids_at_path(path).iter().any(|&id| {
+            tree.get_instance(id)
+                .is_some_and(|instance| is_server_folder(&instance))
+        })
     };
 
-    if in_realm(found_ids, Realm::Shared).is_empty()
-        || !in_realm(found_ids, Realm::Server).is_empty()
-        || !leads_to_server_folder(vfs, found_path, path)
-    {
-        return Vec::new();
+    // Directories that hold no instances, because the project ignores them,
+    // would otherwise look like they were just added every time.
+    let is_ignored = |path: &Path| {
+        tree.get_ids_at_path(base).iter().any(|&id| {
+            tree.get_metadata(id)
+                .is_some_and(|meta| is_path_ignored(&meta.context.path_ignore_rules, path))
+        })
+    };
+
+    // What's in a `Server` folder isn't split any further, so only the first
+    // one matters.
+    let below = path
+        .ancestors()
+        .take_while(|&ancestor| ancestor != base)
+        .collect::<Vec<_>>();
+    let server_folder = below
+        .iter()
+        .rev()
+        .find(|ancestor| ancestor.file_name().is_some_and(is_server_folder_name));
+    if let Some(server_folder) = server_folder {
+        if is_dir(server_folder) != is_server_in_tree(server_folder) && !is_ignored(server_folder) {
+            return true;
+        }
     }
 
-    found_path
-        .ancestors()
-        .skip(1)
-        .map(|ancestor| in_realm(tree.get_ids_at_path(ancestor), Realm::Server))
-        .find(|ids| !ids.is_empty())
-        .unwrap_or_default()
+    // A file like `init.luau` decides what its directory is.
+    let is_init = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("init."));
+    let parent = path.parent().unwrap_or(base);
+    if is_init {
+        let holds_server = is_server_in_tree(parent)
+            || tree
+                .get_ids_at_path(parent)
+                .iter()
+                .any(|&id| holds_server_folder(tree, id));
+        let was_folder = tree.get_ids_at_path(parent).iter().any(|&id| {
+            tree.get_instance(id)
+                .is_some_and(|instance| instance.class_name() == "Folder")
+        });
+        // Other changes to the file leave the directory what it was.
+        let is_added = vfs.metadata(path).is_ok();
+        if holds_server && was_folder == is_added {
+            return true;
+        }
+    }
+
+    if is_dir(path) {
+        // It can have been moved here with everything in it.
+        server_folder.is_none()
+            && any_server_folder(vfs, path, &|folder| {
+                !is_server_in_tree(folder) && !is_ignored(folder)
+            })
+    } else {
+        vfs.metadata(path).is_err()
+            && tree
+                .get_ids_at_path(path)
+                .iter()
+                .any(|&id| holds_server_folder(tree, id))
+    }
+}
+
+fn is_server_folder(instance: &InstanceWithMeta) -> bool {
+    instance.class_name() == "Folder" && is_server_folder_name(OsStr::new(instance.name()))
+}
+
+fn holds_server_folder(tree: &RojoTree, id: Ref) -> bool {
+    tree.descendants(id)
+        .any(|instance| instance.id() != id && is_server_folder(&instance))
+}
+
+/// Whether the predicate holds for a `Server` folder inside of a directory that
+/// isn't inside of another one.
+fn any_server_folder(vfs: &Vfs, path: &Path, predicate: &dyn Fn(&Path) -> bool) -> bool {
+    vfs.read_dir(path).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let entry = entry.path();
+            if !vfs.metadata(entry).is_ok_and(|meta| meta.is_dir()) {
+                return false;
+            }
+
+            if entry.file_name().is_some_and(is_server_folder_name) {
+                predicate(entry)
+            } else {
+                any_server_folder(vfs, entry, predicate)
+            }
+        })
+    })
+}
+
+/// Why an instance couldn't be updated.
+struct SyncFailure {
+    path: PathBuf,
+    message: String,
+
+    /// How many times it makes sense to try again.
+    max_retries: u32,
+}
+
+impl SyncFailure {
+    fn new(path: &Path, error: &anyhow::Error) -> Self {
+        let io_error = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<io::Error>())
+            .map(|error| error.kind());
+
+        Self {
+            path: path.to_path_buf(),
+            message: format!("{error:#}"),
+            max_retries: match io_error {
+                // The contents are wrong, and changing them is a new event.
+                None | Some(io::ErrorKind::InvalidData) => 0,
+                // Most likely something that was deleted while it was read.
+                Some(io::ErrorKind::NotFound) => RETRIES_BEFORE_REPORT,
+                Some(_) => MAX_RETRIES,
+            },
+        }
+    }
+}
+
+/// A path that has to be handled again, because something in it couldn't be
+/// read. No event says when it can, for example when antivirus software or a
+/// backup is done with a file.
+struct Retry {
+    count: u32,
+    due: Instant,
 }
 
 /// What came of a burst of events that is handled together.
@@ -278,8 +430,9 @@ impl JobThreadContext {
     /// in the tree.
     /// It then computes and applies changes for each affected instance ID and
     /// adds them to the batch.
-    fn apply_patches(&self, vfs: &Vfs, path: PathBuf, batch: &mut Batch) {
+    fn apply_patches(&mut self, vfs: &Vfs, path: PathBuf, batch: &mut Batch) {
         let mut tree = self.tree.lock().unwrap();
+        let retried = self.retries.remove(&path).map_or(0, |retry| retry.count);
 
         // Find the nearest ancestor to this path that has
         // associated instances in the tree. This helps make sure
@@ -287,7 +440,7 @@ impl JobThreadContext {
         // receive events for descendants of a large tree being
         // created all at once.
         let mut current_path = path.as_path();
-        let mut affected_ids = loop {
+        let found_ids = loop {
             let ids = tree.get_ids_at_path(current_path);
 
             log::trace!("Path {} affects IDs {:?}", current_path.display(), ids);
@@ -303,30 +456,73 @@ impl JobThreadContext {
             }
         };
 
-        affected_ids.extend(server_ids_above(
-            &tree,
-            vfs,
-            current_path,
-            &path,
-            &affected_ids,
-        ));
+        // These come first, since they make most of the others up to date.
+        let mut affected_ids = ids_to_split_again(&tree, vfs, &path);
+        affected_ids.extend(found_ids);
 
         for id in affected_ids {
             if batch.is_up_to_date(&tree, id) {
                 continue;
             }
 
-            if let Some(patch) = compute_and_apply_changes(&mut tree, vfs, id) {
-                batch.up_to_date.insert(id);
+            match compute_and_apply_changes(&mut tree, vfs, id) {
+                Ok(patch) => {
+                    batch.up_to_date.insert(id);
 
-                if !patch.is_empty() {
-                    batch.applied_patches.push(patch);
+                    if !patch.is_empty() {
+                        batch.applied_patches.push(patch);
+                    }
+                }
+                Err(failure) => {
+                    if retried == failure.max_retries.min(RETRIES_BEFORE_REPORT) {
+                        log::error!(
+                            "Could not sync {}: {}",
+                            failure.path.display(),
+                            failure.message
+                        );
+                        serve_events::sync_error(&failure.path, failure.message);
+                    }
+
+                    if retried < failure.max_retries {
+                        let delay = FIRST_RETRY_DELAY
+                            .saturating_mul(2u32.saturating_pow(retried))
+                            .min(MAX_RETRY_DELAY);
+                        self.retries.insert(
+                            path.clone(),
+                            Retry {
+                                count: retried + 1,
+                                due: Instant::now() + delay,
+                            },
+                        );
+                    }
                 }
             }
         }
     }
 
-    fn handle_vfs_events(&self, events: Vec<VfsEvent>) {
+    fn next_retry(&self) -> Option<Instant> {
+        self.retries.values().map(|retry| retry.due).min()
+    }
+
+    fn handle_retries(&mut self) {
+        let now = Instant::now();
+        let mut paths: Vec<PathBuf> = self
+            .retries
+            .iter()
+            .filter(|(_, retry)| retry.due <= now)
+            .map(|(path, _)| path.clone())
+            .collect();
+        paths.sort();
+
+        let mut batch = Batch::default();
+        for path in paths {
+            let vfs = self.vfs.cached();
+            self.apply_patches(&vfs, path, &mut batch);
+        }
+        self.finish_batch(batch);
+    }
+
+    fn handle_vfs_events(&mut self, events: Vec<VfsEvent>) {
         // Update the VFS immediately with the events.
         for event in &events {
             log::trace!("Vfs event: {:?}", event);
@@ -373,6 +569,10 @@ impl JobThreadContext {
             }
         }
 
+        self.finish_batch(batch);
+    }
+
+    fn finish_batch(&self, batch: Batch) {
         if !batch.applied_patches.is_empty() {
             // The project file may have gained or lost `$assets` declarations.
             let tree = self.tree.lock().unwrap();
@@ -384,7 +584,7 @@ impl JobThreadContext {
         self.message_queue.push_messages(&batch.applied_patches);
     }
 
-    fn handle_vfs_event(&self, event: VfsEvent, batch: &mut Batch) {
+    fn handle_vfs_event(&mut self, event: VfsEvent, batch: &mut Batch) {
         // Instances that come from the same files, like the two halves of a
         // directory split with `$realm`, only have to read them once.
         let vfs = self.vfs.cached();
@@ -525,7 +725,11 @@ impl JobThreadContext {
     }
 }
 
-fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<AppliedPatchSet> {
+fn compute_and_apply_changes(
+    tree: &mut RojoTree,
+    vfs: &Vfs,
+    id: Ref,
+) -> Result<AppliedPatchSet, SyncFailure> {
     let metadata = tree
         .get_metadata(id)
         .expect("metadata missing for instance present in tree");
@@ -538,7 +742,7 @@ fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<
                 id
             );
             log::error!("This is a bug. Please file an issue!");
-            return None;
+            return Ok(AppliedPatchSet::new());
         }
     };
 
@@ -551,18 +755,22 @@ fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<
                 // path still exists. We can generate a snapshot starting at
                 // that path and use it as the source for our patch.
 
-                let snapshot = match snapshot_from_vfs(&metadata.context, vfs, path) {
-                    Ok(snapshot) => snapshot,
-                    Err(err) => {
-                        log::error!("Snapshot error: {:?}", err);
-                        serve_events::sync_error(path, format!("{err:#}"));
-                        return None;
-                    }
-                };
+                let snapshot = snapshot_from_vfs(&metadata.context, vfs, path)
+                    .map_err(|err| SyncFailure::new(path, &err))?;
                 serve_events::sync_ok(path);
 
                 let patch_set = compute_patch_set(snapshot, tree, id);
                 apply_patch_set(tree, patch_set)
+            }
+            Ok(None) if id == tree.get_root_id() => {
+                // There is no tree without its root. The project file is most
+                // likely being replaced by something that deletes it first, and
+                // it isn't watched anymore once it's gone.
+                return Err(SyncFailure {
+                    path: path.clone(),
+                    message: "the project file is gone".to_owned(),
+                    max_retries: u32::MAX,
+                });
             }
             Ok(None) => {
                 // Our instance was previously created from a path, but that
@@ -579,11 +787,7 @@ fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<
 
                 apply_patch_set(tree, patch_set)
             }
-            Err(err) => {
-                log::error!("Error processing filesystem change: {:?}", err);
-                serve_events::sync_error(path, err.to_string());
-                return None;
-            }
+            Err(err) => return Err(SyncFailure::new(path, &err.into())),
         },
 
         InstigatingSource::ProjectNode {
@@ -605,14 +809,7 @@ fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<
                 parent_class.as_ref().map(|name| name.as_str()),
             );
 
-            let snapshot = match snapshot_result {
-                Ok(snapshot) => snapshot,
-                Err(err) => {
-                    log::error!("{:?}", err);
-                    serve_events::sync_error(path, format!("{err:#}"));
-                    return None;
-                }
-            };
+            let snapshot = snapshot_result.map_err(|err| SyncFailure::new(path, &err))?;
             serve_events::sync_ok(path);
 
             let patch_set = compute_patch_set(snapshot, tree, id);
@@ -620,5 +817,5 @@ fn compute_and_apply_changes(tree: &mut RojoTree, vfs: &Vfs, id: Ref) -> Option<
         }
     };
 
-    Some(applied_patch_set)
+    Ok(applied_patch_set)
 }
