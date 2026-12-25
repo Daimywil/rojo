@@ -382,4 +382,199 @@ mod test {
     fn a_watcher_that_lost_events_has_everything_compared() {
         assert!(change_without_event(vec![VfsEvent::Rescan]));
     }
+
+    /// Serves a project that has a package with a project of its own, which
+    /// both ignore the files their globs match.
+    fn serve_with_package(globs: &str, package_globs: &str) -> (InMemoryFs, ServeSession) {
+        let mut imfs = InMemoryFs::new();
+        imfs.load_snapshot(
+            "/game",
+            VfsSnapshot::dir([
+                (
+                    "default.project.json",
+                    VfsSnapshot::file(project_with_package(globs)),
+                ),
+                (
+                    "src",
+                    VfsSnapshot::dir([
+                        ("module.luau", VfsSnapshot::file("return 0")),
+                        ("one.luau", VfsSnapshot::file("")),
+                        ("two.luau", VfsSnapshot::file("")),
+                    ]),
+                ),
+                (
+                    "package",
+                    VfsSnapshot::dir([
+                        (
+                            "default.project.json",
+                            VfsSnapshot::file(package_project(package_globs)),
+                        ),
+                        (
+                            "lib",
+                            VfsSnapshot::dir([
+                                ("three.luau", VfsSnapshot::file("")),
+                                ("four.luau", VfsSnapshot::file("")),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let session = ServeSession::new(Vfs::new(imfs.clone()), Path::new("/game")).unwrap();
+        (imfs, session)
+    }
+
+    fn project_with_package(globs: &str) -> String {
+        format!(
+            r#"{{
+                "name": "test",
+                "globIgnorePaths": {globs},
+                "tree": {{
+                    "$className": "Folder",
+                    "src": {{ "$path": "src" }},
+                    "package": {{ "$path": "package" }}
+                }}
+            }}"#
+        )
+    }
+
+    fn package_project(globs: &str) -> String {
+        format!(
+            r#"{{ "name": "package", "globIgnorePaths": {globs}, "tree": {{ "$path": "lib" }} }}"#
+        )
+    }
+
+    /// The names of all modules, in alphabetical order.
+    fn module_names(session: &ServeSession) -> Vec<String> {
+        let tree = session.tree();
+        let mut names: Vec<String> = tree
+            .descendants(tree.get_root_id())
+            .filter(|instance| instance.class_name() == "ModuleScript")
+            .map(|instance| instance.name().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn wait_for_modules(session: &ServeSession, expected: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while module_names(session) != expected && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(module_names(session), expected);
+    }
+
+    /// Every comparison used to add the ignore rules of the project to the ones
+    /// that were already there. That made all instances count as changed, and
+    /// the memory they take grew with every burst of events.
+    #[test]
+    fn comparing_everything_only_finds_changes() {
+        let (mut imfs, session) = serve_with_package(r#"["**/one.luau"]"#, r#"["**/three.luau"]"#);
+        let contexts = || -> Vec<(String, InstanceContext)> {
+            let tree = session.tree();
+            tree.descendants(tree.get_root_id())
+                .map(|instance| {
+                    (
+                        instance.name().to_owned(),
+                        instance.metadata().context.clone(),
+                    )
+                })
+                .collect()
+        };
+        let contexts_at_start = contexts();
+
+        for round in 1..=3 {
+            // This is the only thing to find, and says when the comparison is
+            // done.
+            let source = format!("return {round}");
+            imfs.load_snapshot("/game/src/module.luau", VfsSnapshot::file(source.clone()))
+                .unwrap();
+            imfs.raise_event(VfsEvent::Rescan);
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while module_source(&session) != source && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(module_source(&session), source);
+
+            let (cursor, patches) =
+                futures::executor::block_on(session.message_queue().subscribe(round - 1)).unwrap();
+            assert_eq!(cursor, round);
+            assert_eq!(patches.len(), 1);
+            assert!(patches[0].added.is_empty() && patches[0].removed.is_empty());
+            // The metadata isn't printed, since globs have pages of it.
+            assert_eq!(patches[0].updated.len(), 1);
+            assert!(patches[0].updated[0].changed_metadata.is_none());
+            assert!(contexts() == contexts_at_start, "a context changed");
+        }
+    }
+
+    #[test]
+    fn ignored_files_stay_ignored() {
+        let (mut imfs, session) = serve_with_package(
+            r#"["**/*.spec.luau", "**/one.luau"]"#,
+            r#"["**/*.story.luau", "**/three.luau"]"#,
+        );
+        assert_eq!(module_names(&session), ["four", "module", "two"]);
+
+        // The package is inside of the project, so the globs of both hold in it.
+        let mut write = |path: &str| {
+            imfs.load_snapshot(path, VfsSnapshot::file("return 1"))
+                .unwrap();
+            imfs.raise_event(VfsEvent::Create(path.into()));
+        };
+        write("/game/src/new.spec.luau");
+        write("/game/src/one.luau");
+        write("/game/package/lib/new.spec.luau");
+        write("/game/package/lib/new.story.luau");
+        write("/game/package/lib/three.luau");
+        write("/game/src/five.luau");
+        write("/game/package/lib/six.luau");
+        wait_for_modules(&session, &["five", "four", "module", "six", "two"]);
+
+        imfs.raise_event(VfsEvent::Rescan);
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(
+            module_names(&session),
+            ["five", "four", "module", "six", "two"]
+        );
+
+        for path in ["/game/src/one.luau", "/game/package/lib/six.luau"] {
+            session.vfs().remove_file(path).unwrap();
+            imfs.raise_event(VfsEvent::Remove(path.into()));
+        }
+        wait_for_modules(&session, &["five", "four", "module", "two"]);
+    }
+
+    /// A glob that was taken out of the project used to hold until the server
+    /// was started again.
+    #[test]
+    fn changed_ignore_globs_take_effect() {
+        let (mut imfs, session) = serve_with_package(r#"["**/one.luau"]"#, r#"["**/three.luau"]"#);
+        assert_eq!(module_names(&session), ["four", "module", "two"]);
+
+        let mut write = |path: &str, contents: String| {
+            imfs.load_snapshot(path, VfsSnapshot::file(contents))
+                .unwrap();
+            imfs.raise_event(VfsEvent::Write(path.into()));
+        };
+
+        let project = "/game/default.project.json";
+        write(project, project_with_package(r#"["**/two.luau"]"#));
+        wait_for_modules(&session, &["four", "module", "one"]);
+
+        let package = "/game/package/default.project.json";
+        write(package, package_project(r#"["**/four.luau"]"#));
+        wait_for_modules(&session, &["module", "one", "three"]);
+
+        // The globs of the project hold in the package too.
+        write(project, project_with_package(r#"["**/three.luau"]"#));
+        wait_for_modules(&session, &["module", "one", "two"]);
+
+        write(project, project_with_package("[]"));
+        write(package, package_project("[]"));
+        wait_for_modules(&session, &["four", "module", "one", "three", "two"]);
+    }
 }

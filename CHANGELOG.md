@@ -70,6 +70,8 @@ Making a new release? Simply add the new header with the version and date undern
 * Fixed scripts keeping their old source when Studio fails to write the new one, for example because the script is being edited. The plugin tries again, and warns if it doesn't work.
 * A change that the plugin can't apply no longer keeps the changes after it from being applied. The plugin then compares everything with the server and applies what's missing.
 * Fixed changes overtaking each other in the plugin when applying one takes a while, which could leave the older one in Studio.
+* Fixed `rojo serve` taking more and more memory, up to gigabytes, the more often many files changed at once or the project file was saved. Each time, the project's ignore globs were added to the ones that were already there, and every instance counted as changed.
+* Globs that are removed from `globIgnorePaths` now stop holding right away, instead of when the server is started again.
 
 [#1333]: https://github.com/rojo-rbx/rojo/pull/1333
 

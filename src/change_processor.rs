@@ -323,8 +323,19 @@ fn changes_split(tree: &RojoTree, vfs: &Vfs, base: &Path, path: &Path) -> bool {
     // would otherwise look like they were just added every time.
     let is_ignored = |path: &Path| {
         tree.get_ids_at_path(base).iter().any(|&id| {
-            tree.get_metadata(id)
-                .is_some_and(|meta| is_path_ignored(&meta.context.path_ignore_rules, path))
+            let Some(instance) = tree.get_instance(id) else {
+                return false;
+            };
+
+            // The root of a project only has the rules from outside of it. What
+            // is inside of it has the ones of the project too, which come last
+            // and can make exceptions to the others.
+            let rules = std::iter::once(id)
+                .chain(instance.children().iter().copied())
+                .filter_map(|id| tree.get_metadata(id))
+                .map(|meta| &meta.context.path_ignore_rules)
+                .max_by_key(|rules| rules.len());
+            rules.is_some_and(|rules| is_path_ignored(rules, path))
         })
     };
 
@@ -908,4 +919,103 @@ fn compute_and_apply_changes(
     };
 
     Ok(applied_patch_set)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    use memofs::{InMemoryFs, VfsSnapshot};
+
+    use crate::serve_session::ServeSession;
+
+    /// A `Server` folder that is ignored holds no instances, which has to be
+    /// told apart from one that was just added.
+    #[test]
+    fn ignored_server_folders_split_nothing() {
+        let file = || VfsSnapshot::file("");
+        let mut imfs = InMemoryFs::new();
+        imfs.load_snapshot(
+            "/game",
+            VfsSnapshot::dir([
+                (
+                    "default.project.json",
+                    VfsSnapshot::file(
+                        r#"{
+                            "name": "test",
+                            "globIgnorePaths": ["**/by-project/Server"],
+                            "tree": {
+                                "$className": "Folder",
+                                "shared": { "$path": "src", "$realm": "shared" },
+                                "server": { "$path": "src", "$realm": "server" }
+                            }
+                        }"#,
+                    ),
+                ),
+                (
+                    "src",
+                    VfsSnapshot::dir([(
+                        "package",
+                        VfsSnapshot::dir([
+                            (
+                                "default.project.json",
+                                VfsSnapshot::file(
+                                    r#"{
+                                        "name": "package",
+                                        "globIgnorePaths": [
+                                            "**/by-package/Server",
+                                            "!**/kept/by-project/Server"
+                                        ],
+                                        "tree": { "$path": "lib" }
+                                    }"#,
+                                ),
+                            ),
+                            (
+                                "lib",
+                                VfsSnapshot::dir([
+                                    ("Server", VfsSnapshot::dir([("a.luau", file())])),
+                                    ("shared.luau", file()),
+                                    (
+                                        "by-project",
+                                        VfsSnapshot::dir([(
+                                            "Server",
+                                            VfsSnapshot::dir([("b.luau", file())]),
+                                        )]),
+                                    ),
+                                    (
+                                        "by-package",
+                                        VfsSnapshot::dir([(
+                                            "Server",
+                                            VfsSnapshot::dir([("c.luau", file())]),
+                                        )]),
+                                    ),
+                                ]),
+                            ),
+                        ]),
+                    )]),
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let session = ServeSession::new(Vfs::new(imfs.clone()), Path::new("/game")).unwrap();
+        let splits_again = |path: &str| {
+            let path = Path::new("/game/src/package/lib").join(path);
+            !ids_to_split_again(&session.tree(), session.vfs(), &path).is_empty()
+        };
+
+        assert!(!splits_again("Server/a.luau"));
+        assert!(!splits_again("by-project/Server/b.luau"));
+        assert!(!splits_again("by-package/Server/c.luau"));
+
+        // The package makes an exception for the second one.
+        for path in ["added/Server", "kept/by-project/Server"] {
+            imfs.load_snapshot(
+                Path::new("/game/src/package/lib").join(path),
+                VfsSnapshot::dir([("d.luau", file())]),
+            )
+            .unwrap();
+            assert!(splits_again(&format!("{path}/d.luau")), "{path}");
+        }
+    }
 }

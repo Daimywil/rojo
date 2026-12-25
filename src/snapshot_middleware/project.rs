@@ -29,7 +29,7 @@ use crate::{
 use super::{emit_legacy_scripts_default, snapshot_from_vfs};
 
 pub fn snapshot_project(
-    context: &InstanceContext,
+    outer_context: &InstanceContext,
     vfs: &Vfs,
     path: &Path,
     name: &str,
@@ -41,7 +41,7 @@ pub fn snapshot_project(
         None => panic!("Project is missing a name"),
     };
 
-    let mut context = context.clone();
+    let mut context = outer_context.clone();
     context.clear_sync_rules();
 
     let rules = project.glob_ignore_paths.iter().map(|glob| PathIgnoreRule {
@@ -85,6 +85,12 @@ pub fn snapshot_project(
             // nodes that aren't roots. They'll be updated as part of the project
             // file being updated.
             snapshot.metadata.relevant_paths.push(path.to_path_buf());
+
+            // The next snapshot starts from the project file too, which adds
+            // what the project says to the context. If that was in there
+            // already, every snapshot would add all of its ignore rules again,
+            // and rules that were removed from the project would still hold.
+            snapshot.metadata.context = outer_context.clone();
 
             Ok(Some(snapshot))
         }
